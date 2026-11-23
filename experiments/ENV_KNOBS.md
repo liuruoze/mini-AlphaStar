@@ -45,6 +45,7 @@
 | `MAS_ATTACK_TIME_TICK` | MAS_ | 1 | 1 | 0 |
 | `MAS_BATCH_ACTING` | MAS_ | 3 | 8 | 0 |
 | `MAS_BATCH_SCALE` | MAS_ | 1 | 1 | 16 |
+| `MAS_BATCH_WAIT_MS` | MAS_ | 1 | 1 | 0 |
 | `MAS_BS_STALL_EXIT` | MAS_ | 1 | 1 | 1 |
 | `MAS_BS_STALL_SEC` | MAS_ | 1 | 1 | 300 |
 | `MAS_BS_STALL_WATCH` | MAS_ | 1 | 1 | 1 |

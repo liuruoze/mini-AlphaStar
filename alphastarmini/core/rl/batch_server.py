@@ -620,6 +620,11 @@ class AsyncBatchInferenceServer(BatchInferenceServer):
             max_selected=max_selected, return_logits=return_logits)
         self.max_batch = int(max_batch) if max_batch else self.N
         self.poll_s = poll_s
+        # 2026-11-23 晚：批等待窗口。_collect() 是"此刻有多少拿多少"，
+        # 实测平均 batch 只有 7/30 —— GPU 每轮只算一个小 batch，forward 占每轮 86%。
+        # 给一个极短窗口（毫秒级）让更多请求凑进来，换取更大的 batch。
+        # 默认 0 = 完全保持原行为（不改变任何历史结果）。
+        self.batch_wait = float(os.environ.get("MAS_BATCH_WAIT_MS", "0") or 0) / 1000.0
         self.applied_version = -1      # 第 65 轮：server 已应用的权重版本
         self.req = mp.Array('i', self.N)
         self.ev_done = [mp.Event() for _ in range(self.N)]
@@ -888,6 +893,14 @@ class AsyncBatchInferenceServer(BatchInferenceServer):
                 sleep(self.poll_s)
                 continue
             last_progress = time()
+            # 批等待：已经有请求时不立刻开跑，再等最多 batch_wait 秒让请求凑齐。
+            # 代价是每轮多几毫秒延迟；收益是 forward 一次算更多样本。
+            if self.batch_wait > 0 and len(idxs) < self.max_batch:
+                _t_wait = time()
+                while (len(idxs) < self.max_batch
+                       and (time() - _t_wait) < self.batch_wait):
+                    sleep(0.0005)
+                    idxs = self._collect()
             idxs = idxs[:self.max_batch]
 
             if os.environ.get("MAS_FAULT_BS_STALL") == "1" and rounds == 0:
@@ -1173,4 +1186,6 @@ class AsyncBatchInferenceServer(BatchInferenceServer):
         # 第 70 轮：episode 边界契约（bad 必须为 0）
         s += " | 新episode首步h=0: ok %d / bad %d" % (self.h0_ok, self.h0_bad)
         s += " | 通知=%s" % self.notify_mode
+        if getattr(self, "batch_wait", 0):
+            s += " | 批等待=%.1fms" % (self.batch_wait * 1000.0)
         return s

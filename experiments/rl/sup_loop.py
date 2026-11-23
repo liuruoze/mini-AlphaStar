@@ -173,6 +173,15 @@ def main():
             if v is not None and v != last_v:
                 last_v, last_change = v, time.time()
 
+            # 训练到点后 v_steps 会自然停住（不是僵死），所以要按 SECS 区分：
+            # SECS 之前 → 停住就是卡死；SECS 之后 → 只是收尾，给一段宽限再强杀。
+            _elapsed = time.time() - t0
+            _train_done = _elapsed > float(SECS) + 120
+            if _train_done:
+                if _elapsed > float(SECS) + 600:
+                    stall_reason = "收尾超过 600s 仍未退出（训练已结束 %.0fs）" % (float(SECS),)
+                    break
+                continue
             if time.time() - last_change > HB_STALE:
                 stall_reason = ("v_steps 停在 %s 已 %.0fs（阈值 %.0fs）"
                                 % (last_v, time.time() - last_change, HB_STALE))
