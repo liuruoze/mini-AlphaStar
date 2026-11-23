@@ -334,3 +334,10 @@
 | `SCAN_OUT` | 其它 | 2 | 2 | replay_action_scan.json |
 | `SEL_MAX_STEPS` | 其它 | 2 | 2 | 12000 |
 | `SEL_REPLAY` | 其它 | 2 | 2 | Simple64_2021-12-14-09-33-00.SC2Replay |
+| `SUP_ACT` | 其它 | 1 | 1 | 2 |
+| `SUP_CHECK` | 其它 | 1 | 1 | 30 |
+| `SUP_HB_STALE` | 其它 | 1 | 1 | 180 |
+| `SUP_MAX` | 其它 | 1 | 1 | 0 |
+| `SUP_PAR` | 其它 | 1 | 1 | 15 |
+| `SUP_SECS` | 其它 | 1 | 1 | 3000 |
+| `SUP_STOP_ON_OK` | 其它 | 1 | 1 | 0 |
