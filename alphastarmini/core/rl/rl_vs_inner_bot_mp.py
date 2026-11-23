@@ -1829,8 +1829,43 @@ def test(on_server=False, replay_path=None):
         print("[test] batch acting 已开启：%d 个 actor 共用一个 server（%s）"
               % (total_actors, batch_dev), flush=True)
 
+    # ---- 2026-11-24：spawn 启动看门狗 ----
+    # 现象（11-23 晚实测）：PARALLEL=20 时父进程会卡在某个 `p.start()` 里，
+    # `wchan=pipe_wait`（spawn 的管道握手），**永远不返回**。
+    # 已起的少数 worker 照常训练，所以表面只表现为"吞吐偏低"；
+    # 而且心跳线程在 spawn 循环**之后**才创建，日志里连 heartbeat.txt 都没有。
+    # 这是"静默假死"，与六号僵死同类但不同源，必须变成可见错误。
+    #
+    # 做法：起一个守护线程，在 spawn 期间盯着进度；超时仍未起完就 dump 栈并终止整组。
+    # 守护线程能跑是因为 `p.start()` 内部在读管道时会释放 GIL。
+    _spawn_state = {"rank": -1, "started": 0, "done": False}
+    _spawn_limit = float(os.environ.get("MAS_SPAWN_TIMEOUT", "180"))
+
+    def _spawn_watch():
+        _t0 = time()
+        while not _spawn_state["done"]:
+            sleep(2)
+            if _spawn_state["done"]:
+                return
+            if time() - _t0 > _spawn_limit:
+                import faulthandler
+                import sys as _sys
+                print("[spawn] 启动超过 %.0fs 仍未完成：已起 %d/%d，卡在 rank=%d"
+                      % (time() - _t0, _spawn_state["started"], PARALLEL,
+                         _spawn_state["rank"]), flush=True)
+                faulthandler.dump_traceback(file=_sys.stderr, all_threads=True)
+                _abort_process_group(72)
+                return
+
+    try:
+        import threading as _th
+        _th.Thread(target=_spawn_watch, daemon=True).start()
+    except Exception:
+        pass
+
     worker_procs = []
     for rank in range(PARALLEL):
+        _spawn_state["rank"] = rank
         p = mp.Process(target=Worker, args=(synchronizer, rank, optimizer, q_winloss, q_points, v_steps,
                                             use_cuda_device, model_learner, device_learner, log_path,
                                             None, None, batch_srv),
@@ -1838,11 +1873,14 @@ def test(on_server=False, replay_path=None):
         p.start()
         processes.append(p)
         worker_procs.append(p)
+        _spawn_state["started"] = len(worker_procs)
 
+    # 全部 worker 起完 → 通知看门狗收工（Parameter_Server 也快到齐了）
     ps = mp.Process(target=Parameter_Server, args=(synchronizer, q_winloss, q_points, v_steps, 
                                                    use_cuda_device, model_learner, log_path, model_save_path))
     ps.start()
     processes.append(ps)
+    _spawn_state["done"] = True
 
     # ---- 第 50 轮：收尾哨兵 ----
     # 为什么需要：`Parameter_Server` 的唯一退出条件是「收满 TRAIN_ITERS 条 episode 结果」，

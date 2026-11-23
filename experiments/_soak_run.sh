@@ -105,7 +105,11 @@ START=$(date +%s)
 # 第 84 轮（DS，#71）：`>` 改 `>>`。README #53 说过要改但一直没改：
 # python 父进程与 SC2 子进程共享同一个 stdout fd、各自独立偏移，
 # `>` 会让两边的写入互相覆盖，事后 grep 不到关键行。
-python run_rl.py >> "$OUT/run.log" 2>&1
+# 2026-11-24：硬超时兜底。训练时长之外再给 900 s（启动 + 收尾），
+# 到点无论卡在哪都结束——防的是"父进程卡在 spawn 握手 / join 里永远不返回"，
+# 那种情况脚本会一直等下去，整晚占着卡。
+HARD_LIMIT=$((SECS + 900))
+timeout --signal=TERM --kill-after=60 "$HARD_LIMIT" python run_rl.py >> "$OUT/run.log" 2>&1
 RC=$?
 END=$(date +%s)
 XID_AFTER=$(dmesg 2>/dev/null | grep -ci "xid" || true)
