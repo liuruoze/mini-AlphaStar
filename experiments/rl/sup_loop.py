@@ -212,9 +212,15 @@ def main():
 
         rc = proc.wait()
         dur = time.time() - t0
+        # 把退出码翻译成人话，否则 rc=72（spawn 超时）会被误读成"正常结束"。
+        _rc_note = {72: "spawn 启动超时（看门狗 killpg）",
+                    124: "shell 硬超时",
+                    143: "被 SIGTERM（外部终止或硬超时）",
+                    70: "进程内看门狗判定僵死"}.get(rc, "")
         with open(index, "a") as f:
+            _note = stall_reason or _rc_note or ("正常结束" if rc == 0 else "异常退出")
             f.write("%s  attempt=%d  tag=%s  rc=%s  dur=%.0fs  %s\n"
-                    % (_stamp(), attempt, tag, rc, dur, stall_reason or "正常结束"))
+                    % (_stamp(), attempt, tag, rc, dur, _note))
         print("[sup] 第 %d 次结束 rc=%s 用时 %.0fs %s"
               % (attempt, rc, dur, ("（" + stall_reason + "）") if stall_reason else ""),
               flush=True)
