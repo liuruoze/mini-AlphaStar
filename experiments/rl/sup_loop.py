@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""无限重启 supervisor：卡死就记现场、杀掉、重跑。
+
+为什么需要它（2026-11-23，DS+HY）：
+  看门狗装在 batch server **进程内**，它只能覆盖"主线程卡住、守护线程还能跑"。
+  如果整个进程冻死（所有线程陷在 C 层），进程内取证全部失效——#6 当时
+  faulthandler 一条栈都没打出来，很可能就是这种。所以需要**进程外**的第三只眼。
+
+它做三件事：
+  1. 每 SUP_CHECK 秒看一次心跳文件；超过 SUP_HB_STALE 秒没更新 → 判定僵死；
+  2. 判定僵死后，从**外部**抓四份证据（心跳停 / SM 利用率 / 进程状态 / GPU 进程表）；
+  3. 杀掉整个进程组，换一个带时间戳的目录重跑，把每次尝试记进 sup_index.txt。
+
+用法：
+  setsid nohup python experiments/rl/sup_loop.py > /tmp/sup.log 2>&1 &
+
+环境变量：
+  SUP_SECS      每轮时长（秒），默认 3000
+  SUP_PAR/SUP_ACT  并行 Worker 数 / 每 Worker 的 actor 数，默认 15 / 2
+  SUP_MAX       最多尝试几次（0=无限），默认 0
+  SUP_CHECK     心跳检查间隔（秒），默认 30
+  SUP_HB_STALE  v_steps 多久没涨 / 心跳多久没更新判僵死（秒），默认 180
+  SUP_STOP_ON_OK  正常结束（rc=0）就停，默认 0（诱捕模式：一直重跑）
+  MAS_RL_INIT_MODEL  透传给 _soak_run.sh
+"""
+import datetime
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+LOG_DIR = os.path.join(ROOT, "log")
+RUNNER = os.path.join(ROOT, "experiments", "_soak_run.sh")
+
+SECS = os.environ.get("SUP_SECS", "3000")
+PAR = os.environ.get("SUP_PAR", "15")
+ACT = os.environ.get("SUP_ACT", "2")
+MAX_ATTEMPTS = int(os.environ.get("SUP_MAX", "0"))
+STOP_ON_OK = os.environ.get("SUP_STOP_ON_OK", "0") == "1"
+CHECK = float(os.environ.get("SUP_CHECK", "30"))
+HB_STALE = float(os.environ.get("SUP_HB_STALE", "180"))
+
+
+def _stamp():
+    return datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def _sh(cmd, timeout=8):
+    """跑一条外部命令，失败返回说明字符串而不是抛异常。"""
+    try:
+        r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=timeout, check=False)
+        return r.stdout.decode("utf-8", "replace").strip()
+    except Exception as e:                     # noqa: BLE001
+        return "<失败: %r>" % (e,)
+
+
+def _group_pids(pgid):
+    """取出该进程组里的所有 pid（外部读 /proc，不依赖 psutil）。"""
+    pids = []
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/%s/stat" % name) as f:
+                fields = f.read().split()
+            # stat 的第 5 个字段是 pgrp（字段 1 是 pid，2 是 comm，可能含空格）
+            if int(fields[4]) == pgid:
+                pids.append(int(name))
+        except Exception:
+            pass
+    return pids
+
+
+def capture(tag, reason, pgid):
+    """抓四份证据，写进该轮目录下的 ext_evidence/。"""
+    base = os.path.join(LOG_DIR, "soak_" + tag)
+    out = os.path.join(base, "ext_evidence")
+    os.makedirs(out, exist_ok=True)
+
+    with open(os.path.join(out, "reason.txt"), "w") as f:
+        f.write("时间: %s\n原因: %s\n进程组: %s\n" % (_stamp(), reason, pgid))
+
+    with open(os.path.join(out, "gpu.csv"), "w") as f:
+        f.write("# 四张卡：利用率 + 显存\n")
+        f.write(_sh(["nvidia-smi", "--query-gpu=index,utilization.gpu,memory.used",
+                     "--format=csv,noheader"]) + "\n")
+        f.write("\n# 谁在这张卡上\n")
+        f.write(_sh(["nvidia-smi", "--query-compute-apps=pid,gpu_uuid,used_memory",
+                     "--format=csv,noheader"]) + "\n")
+
+    pids = _group_pids(pgid)
+    with open(os.path.join(out, "procs.txt"), "w") as f:
+        f.write("进程组 %s 共 %d 个进程\n\n" % (pgid, len(pids)))
+        f.write(_sh(["ps", "-o", "pid,ppid,stat,etime,wchan:32,args", "-g", str(pgid)]) + "\n")
+        for pid in pids[:40]:
+            try:
+                with open("/proc/%d/status" % pid) as pf:
+                    head = [next(pf) for _ in range(12)]
+                with open("/proc/%d/stat" % pid) as sf:
+                    st = sf.read().split()
+                f.write("\n==== pid %d  state=%s  threads=%s  rss_pages=%s\n"
+                        % (pid, st[2], st[19], st[23]))
+                f.write("".join(head))
+            except Exception:
+                pass
+
+    print("[sup] 证据已写入 %s" % out, flush=True)
+    return out
+
+
+def main():
+    if not os.path.exists(RUNNER):
+        print("[sup] 找不到 %s" % RUNNER, flush=True)
+        return 2
+    os.makedirs(LOG_DIR, exist_ok=True)
+    index = os.path.join(LOG_DIR, "sup_index.txt")
+
+    attempt = 0
+    while True:
+        attempt += 1
+        if MAX_ATTEMPTS and attempt > MAX_ATTEMPTS:
+            print("[sup] 已达上限 %d 次，退出" % MAX_ATTEMPTS, flush=True)
+            return 0
+
+        tag = "sup_%s_%02d" % (_stamp(), attempt)
+        print("[sup] 第 %d 次启动 tag=%s secs=%s par=%s act=%s"
+              % (attempt, tag, SECS, PAR, ACT), flush=True)
+
+        env = dict(os.environ)
+        env.setdefault("SUP_TAG", tag)
+        proc = subprocess.Popen(
+            ["bash", RUNNER, tag, SECS, "1", PAR, ACT, "1"],
+            cwd=ROOT, env=env, preexec_fn=os.setsid)
+
+        hb = os.path.join(LOG_DIR, "soak_" + tag, "heartbeat.txt")
+        # ⚠️ 只看心跳文件的 mtime 是**错的**：心跳由**父进程**写，batch server 停摆时
+        # 父进程照写，只是 v_steps 不再增长（这正是 #6 的形态：actor 全停但进程全活）。
+        # 所以主判据是 **v_steps 是否还在涨**，mtime 只作"父进程也冻住"的兜底。
+        stall_reason = ""
+        t0 = time.time()
+        last_v, last_change, last_mtime = None, time.time(), time.time()
+        while proc.poll() is None:
+            time.sleep(CHECK)
+            if proc.poll() is not None:
+                break
+            if not os.path.exists(hb):
+                if time.time() - t0 > HB_STALE * 3:
+                    stall_reason = "心跳文件在 %.0fs 后仍未创建" % (time.time() - t0)
+                    break
+                continue
+
+            mt = os.path.getmtime(hb)
+            if mt != last_mtime:
+                last_mtime = mt
+            # 读最后一行里的 v_steps
+            try:
+                with open(hb, "rb") as f:
+                    f.seek(0, os.SEEK_END)
+                    f.seek(max(0, f.tell() - 4096))
+                    tail = f.read().decode("utf-8", "replace").strip().splitlines()
+                v = None
+                for line in reversed(tail):
+                    if "v_steps=" in line:
+                        v = line.split("v_steps=")[1].split()[0]
+                        break
+            except Exception:
+                v = None
+
+            if v is not None and v != last_v:
+                last_v, last_change = v, time.time()
+
+            if time.time() - last_change > HB_STALE:
+                stall_reason = ("v_steps 停在 %s 已 %.0fs（阈值 %.0fs）"
+                                % (last_v, time.time() - last_change, HB_STALE))
+                break
+            if time.time() - last_mtime > HB_STALE * 2:
+                stall_reason = "心跳文件 %.0fs 未更新（父进程可能也冻住）" % (time.time() - last_mtime)
+                break
+
+        if stall_reason:
+            print("[sup] 外部判定僵死：%s" % stall_reason, flush=True)
+            try:
+                capture(tag, stall_reason, os.getpgid(proc.pid))
+            except Exception as e:             # noqa: BLE001
+                print("[sup] 取证失败: %r" % (e,), flush=True)
+            # 先 TERM 再 KILL，给 python 一次写日志的机会
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+            except Exception:
+                pass
+            for _ in range(20):
+                if proc.poll() is not None:
+                    break
+                time.sleep(1)
+            try:
+                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+            except Exception:
+                pass
+
+        rc = proc.wait()
+        dur = time.time() - t0
+        with open(index, "a") as f:
+            f.write("%s  attempt=%d  tag=%s  rc=%s  dur=%.0fs  %s\n"
+                    % (_stamp(), attempt, tag, rc, dur, stall_reason or "正常结束"))
+        print("[sup] 第 %d 次结束 rc=%s 用时 %.0fs %s"
+              % (attempt, rc, dur, ("（" + stall_reason + "）") if stall_reason else ""),
+              flush=True)
+        # 诱捕模式（默认）一直重跑；接真实训练时用 SUP_STOP_ON_OK=1，
+        # 正常跑完就退出，只在僵死（rc=70 / 外部判定）后才重启。
+        if rc == 0 and STOP_ON_OK:
+            print("[sup] 正常结束且 SUP_STOP_ON_OK=1，不再重启", flush=True)
+            return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

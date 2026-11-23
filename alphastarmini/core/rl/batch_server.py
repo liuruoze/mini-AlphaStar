@@ -833,6 +833,24 @@ class AsyncBatchInferenceServer(BatchInferenceServer):
                         print("[stall] batch server %.0fs 未完成一轮（第 %d 次观察），dump 全线程栈"
                               % (_dt, self._stall_dumps), flush=True)
                         faulthandler.dump_traceback(file=_sys.stderr, all_threads=True)
+                        # 2026-11-23（DS+HY）：顺手记 GPU 利用率，这是唯一能低成本二选一
+                        # 定位病因的信号——
+                        #   SM≈0% 且卡在同步调用 → 在等一个不会来的完成信号（流/驱动层）
+                        #   SM≈100% 不前进      → kernel 空转/死锁（应用层）
+                        # **必须用外部进程**（nvidia-smi），不能在本进程里调 CUDA API：
+                        # 本进程可能正卡在 CUDA 上，任何 CUDA 调用都会二次阻塞。
+                        # 四张卡全记：一次调用本来就返回四行，且 GPU0 与 cuda:1 各有嫌疑。
+                        try:
+                            import subprocess as _sp
+                            _o = _sp.run(
+                                ["nvidia-smi",
+                                 "--query-gpu=index,utilization.gpu,memory.used",
+                                 "--format=csv,noheader"],
+                                stdout=_sp.PIPE, stderr=_sp.STDOUT, timeout=5)
+                            _txt = _o.stdout.decode("utf-8", "replace").strip()
+                            print("[stall] GPU 利用率：\n%s" % _txt, flush=True)
+                        except Exception as _e:
+                            print("[stall] GPU 利用率读取失败：%r" % (_e,), flush=True)
                         self._last_round_ts = time()   # 避免每 15 秒刷一次
                         if (os.environ.get("MAS_BS_STALL_EXIT", "1") == "1"
                                 and self._stall_dumps >= 2):
