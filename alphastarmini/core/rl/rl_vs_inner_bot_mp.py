@@ -1848,7 +1848,8 @@ def test(on_server=False, replay_path=None):
     #
     # 做法：起一个守护线程，在 spawn 期间盯着进度；超时仍未起完就 dump 栈并终止整组。
     # 守护线程能跑是因为 `p.start()` 内部在读管道时会释放 GIL。
-    _spawn_state = {"rank": -1, "started": 0, "done": False}
+    # HY_WATCHDOG_STAGE: 区分卡在 PS 还是 worker，避免 rank=-1 误导
+    _spawn_state = {"rank": -1, "started": 0, "done": False, "stage": "init"}
     _spawn_limit = float(os.environ.get("MAS_SPAWN_TIMEOUT", "180"))
 
     def _spawn_watch():
@@ -1860,9 +1861,15 @@ def test(on_server=False, replay_path=None):
             if time() - _t0 > _spawn_limit:
                 import faulthandler
                 import sys as _sys
-                print("[spawn] 启动超过 %.0fs 仍未完成：已起 %d/%d，卡在 rank=%d"
-                      % (time() - _t0, _spawn_state["started"], PARALLEL,
-                         _spawn_state["rank"]), flush=True)
+                _stage = _spawn_state.get("stage", "init")
+                if _stage == "PS":
+                    _where = "卡在 Parameter_Server 的 start()（worker 尚未开始）"
+                elif _stage == "worker":
+                    _where = "卡在 worker rank=%d" % _spawn_state["rank"]
+                else:
+                    _where = "卡在启动初始化（stage=%s）" % _stage
+                print("[spawn] 启动超过 %.0fs 仍未完成：已起 %d/%d，%s"
+                      % (time() - _t0, _spawn_state["started"], PARALLEL, _where), flush=True)
                 faulthandler.dump_traceback(file=_sys.stderr, all_threads=True)
                 _abort_process_group(72)
                 return
@@ -1874,12 +1881,14 @@ def test(on_server=False, replay_path=None):
         pass
 
     # HY_PS_FIRST_FIX: 先起 PS 再起 workers——实测卡在最后一个进程(PS)的 fork
+    _spawn_state["stage"] = "PS"
     ps = mp.Process(target=Parameter_Server, args=(synchronizer, q_winloss, q_points, v_steps,
                                                    use_cuda_device, model_learner, log_path, model_save_path))
     ps.start()
     processes.append(ps)
 
     worker_procs = []
+    _spawn_state["stage"] = "worker"
     for rank in range(PARALLEL):
         _spawn_state["rank"] = rank
         p = mp.Process(target=Worker, args=(synchronizer, rank, optimizer, q_winloss, q_points, v_steps,
