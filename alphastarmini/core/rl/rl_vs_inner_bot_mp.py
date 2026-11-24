@@ -90,6 +90,16 @@ else:
 #   MAS_PARALLEL=4 MAS_ACTOR_NUMS=12  -> 4 个 Worker，各 12 个 actor
 ACTOR_NUMS = int(os.environ.get("MAS_ACTOR_NUMS", ACTOR_NUMS))
 PARALLEL = int(os.environ.get("MAS_PARALLEL", PARALLEL))
+# HY_SPAWN_CAP_FIX: 实测 worker 进程数 >=17 时最后一个 spawn 的进程 fork 卡死
+# （探针确认：17个worker全部start完成，卡在Parameter_Server的ps.start()）。
+# 保留 cap=16 作为兜底；PS 已改为优先启动。MAS_SPAWN_CAP=0 可关闭（诊断用）。
+_SPAWN_CAP = int(os.environ.get("MAS_SPAWN_CAP", "16"))
+if _SPAWN_CAP > 0 and PARALLEL > _SPAWN_CAP:
+    if not os.environ.get("HY_CAP_WARNED"):
+        os.environ["HY_CAP_WARNED"] = "1"
+        print("[spawn] HY_SPAWN_CAP_FIX: PARALLEL=%d 超过上限 %d，自动降到 %d"
+              % (PARALLEL, _SPAWN_CAP, _SPAWN_CAP), flush=True)
+    PARALLEL = _SPAWN_CAP
 
 # ---- 第 84 轮（DS，#48a）：胜率聚合窗口可配 ----
 # 原实现硬编码 100：`Parameter_Server` 只有凑满 100 局才算一次 win_rate 并写 tensorboard。
@@ -1863,6 +1873,12 @@ def test(on_server=False, replay_path=None):
     except Exception:
         pass
 
+    # HY_PS_FIRST_FIX: 先起 PS 再起 workers——实测卡在最后一个进程(PS)的 fork
+    ps = mp.Process(target=Parameter_Server, args=(synchronizer, q_winloss, q_points, v_steps,
+                                                   use_cuda_device, model_learner, log_path, model_save_path))
+    ps.start()
+    processes.append(ps)
+
     worker_procs = []
     for rank in range(PARALLEL):
         _spawn_state["rank"] = rank
@@ -1875,11 +1891,7 @@ def test(on_server=False, replay_path=None):
         worker_procs.append(p)
         _spawn_state["started"] = len(worker_procs)
 
-    # 全部 worker 起完 → 通知看门狗收工（Parameter_Server 也快到齐了）
-    ps = mp.Process(target=Parameter_Server, args=(synchronizer, q_winloss, q_points, v_steps, 
-                                                   use_cuda_device, model_learner, log_path, model_save_path))
-    ps.start()
-    processes.append(ps)
+    # 全部 worker 起完 → 通知看门狗收工（PS 已在前面启动）
     _spawn_state["done"] = True
 
     # ---- 第 50 轮：收尾哨兵 ----

@@ -148,6 +148,7 @@
 | `MAS_SERVER_GPU` | MAS_ | 1 | 1 | - |
 | `MAS_SKIP_KL` | MAS_ | 1 | 1 | 0 |
 | `MAS_SNAPSHOT_INTERVAL` | MAS_ | 1 | 1 | 8.0 |
+| `MAS_SPAWN_CAP` | MAS_ | 1 | 1 | 16 |
 | `MAS_SPAWN_TIMEOUT` | MAS_ | 1 | 1 | 180 |
 | `MAS_SS_P` | MAS_ | 1 | 1 | 0 |
 | `MAS_START_METHOD` | MAS_ | 1 | 1 | spawn |
@@ -316,6 +317,7 @@
 | `EVAL_SEED_STRIDE` | 其它 | 1 | 1 | 1 |
 | `FL_MAX_STEPS` | 其它 | 2 | 2 | 12000 |
 | `FL_REPLAY` | 其它 | 2 | 2 | Simple64_2021-12-14-09-33-00.SC2Replay |
+| `HY_CAP_WARNED` | 其它 | 1 | 2 | - |
 | `LLM_BACKEND` | 其它 | 1 | 1 | local |
 | `LLM_BASE_URL` | 其它 | 3 | 6 | http://127.0.0.1:8000/v1/http://127.0.0.1:8765/v1/http://127.0.0.1:8769/v1/http://192.168.91.222:11434/v1 |
 | `LLM_DEVICE_MAP` | 其它 | 1 | 1 | - |
