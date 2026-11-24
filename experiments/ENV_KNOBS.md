@@ -148,6 +148,7 @@
 | `MAS_SERVER_GPU` | MAS_ | 1 | 1 | - |
 | `MAS_SKIP_KL` | MAS_ | 1 | 1 | 0 |
 | `MAS_SNAPSHOT_INTERVAL` | MAS_ | 1 | 1 | 8.0 |
+| `MAS_SPAWN_TIMEOUT` | MAS_ | 1 | 1 | 180 |
 | `MAS_SS_P` | MAS_ | 1 | 1 | 0 |
 | `MAS_START_METHOD` | MAS_ | 1 | 1 | spawn |
 | `MAS_STATE_LOG` | MAS_ | 1 | 1 | - |
