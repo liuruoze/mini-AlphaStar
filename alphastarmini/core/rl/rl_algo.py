@@ -526,8 +526,28 @@ def kl(all_logits, selected_mask=None, entity_mask=None,
     return x
 
 
+# [RHO PROBE 12-04] 只读统计：clamp前rho分布 + 被clamp比例。不改变返回值/梯度。
+_RHO_PROBE = os.environ.get("MAS_RHO_PROBE", "0") == "1"
+_RHO_PROBE_N = [0]
+_RHO_PROBE_EVERY = int(os.environ.get("MAS_RHO_PROBE_EVERY", "50") or 50)
+
 def compute_cliped_importance_weights(target_log_prob, behavior_log_prob):
-    return torch.clamp(torch.exp(target_log_prob - behavior_log_prob), max=1.)
+    _raw = torch.exp(target_log_prob - behavior_log_prob)
+    if _RHO_PROBE:
+        _RHO_PROBE_N[0] += 1
+        if _RHO_PROBE_N[0] % _RHO_PROBE_EVERY == 0:
+            with torch.no_grad():
+                _f = _raw.detach().float().flatten()
+                _n = _f.numel()
+                _q = torch.quantile(_f, torch.tensor([0.1, 0.5, 0.9], device=_f.device))
+                print("[RHO] call=%d n=%d mean=%.4f p10=%.4f p50=%.4f p90=%.4f "
+                      "clamp1=%.1f%% lt0.1=%.1f%% lt0.5=%.1f%%" % (
+                          _RHO_PROBE_N[0], _n, _f.mean().item(),
+                          _q[0].item(), _q[1].item(), _q[2].item(),
+                          100.0 * (_f >= 1.0).float().mean().item(),
+                          100.0 * (_f < 0.1).float().mean().item(),
+                          100.0 * (_f < 0.5).float().mean().item()), flush=True)
+    return torch.clamp(_raw, max=1.)
 
 
 def remove_outlier(x, remove=False):

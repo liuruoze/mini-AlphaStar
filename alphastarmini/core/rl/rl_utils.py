@@ -49,6 +49,12 @@ TRAJECTORY_FIELDS = [
     'z_unit_counts',  # the unit_counts for the sampled replay
     'game_loop',  # seconds = int(game_loop / 22.4) 
     'last_list',  # [last_delay, last_action_type, last_repeat_queued]
+    # [pseudo_v2] 每步预计算的伪奖励（float，非None，供独立baseline使用）
+    'r_bo_v2',
+    'r_bu_v2',
+    # [P3 FIX] 区分"真实终局"与"padding填充"，供 td_lambda_loss 精确归一化。
+    # is_final 仍保留原语义（控制 discounts 截断）；is_padding 只用于 loss 分母。
+    'is_padding',
 ]
 
 Trajectory = collections.namedtuple('Trajectory', TRAJECTORY_FIELDS)
