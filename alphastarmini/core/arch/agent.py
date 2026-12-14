@@ -539,7 +539,7 @@ def test():
 
     agent = Agent()
 
-    batch_size = AHP.batch_size * AHP.sequence_length
+    batch_size = AHP.actor_batch_size * AHP.sequence_length
     # dummy scalar list
     scalar_list = []
 

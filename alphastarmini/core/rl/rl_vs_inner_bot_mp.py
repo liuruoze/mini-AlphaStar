@@ -7,8 +7,10 @@
 
 from time import time, sleep, strftime, localtime
 import gc
+import io  # HY_RESUME_V2: meta.json 读写
 import json
 import os
+import hashlib
 import queue as _queue
 
 # FIX(T3a): 多进程 RL 必设。nproc=128 时每个进程的 BLAS/OMP 默认开 128 个线程，
@@ -58,6 +60,21 @@ from alphastarmini.lib.hyper_parameters import RL_Training_Hyper_Parameters as T
 from alphastarmini.lib.sc2 import raw_actions_mapping_protoss as RAMP
 
 import param as P
+# [MAS_BO_TAG_DEDUP] 12-01 switch
+_MAS_BO_TAG_DEDUP = os.environ.get("MAS_BO_TAG_DEDUP", "0") == "1"
+# [pseudo_v2] built_unit/battle：思路参考 DI-Star (opendilab/DI-star, Apache-2.0)，本项目自行改写
+_MAS_PSEUDO_BUILTUNIT_V2 = os.environ.get("MAS_PSEUDO_BUILTUNIT_V2", "0") == "1"
+_MAS_PSEUDO_BATTLE = os.environ.get("MAS_PSEUDO_BATTLE", "0") == "1"
+# [bo_v2] build_order正确版 + 真实Z replay（思路参考DI-Star Apache-2.0，本项目自行实现）
+_MAS_BO_V2 = os.environ.get("MAS_PSEUDO_BO_V2", "0") == "1"
+_MAS_BO_Z_REPLAY = os.environ.get("MAS_PSEUDO_Z_REPLAY", "0") == "1"
+from alphastarmini.core.rl.pseudo_reward import BuildOrderTracker as _Bot2, load_z_pool as _load_z
+_bo_tracker = _Bot2()
+_Z_POOL = _load_z("./bo_events_dir1_withloc_20261201.json") if (_MAS_BO_V2 and _MAS_BO_Z_REPLAY) else []
+from alphastarmini.core.rl.pseudo_reward import BuiltUnitTracker as _But, BattleTracker as _Btt
+_bu_tracker = _But()
+_battle_tracker = _Btt(norm=float(os.environ.get("MAS_PSEUDO_BATTLE_NORM", "1000")),
+                       use_opponent=os.environ.get("MAS_PSEUDO_BATTLE_OPPONENT", "0") == "1")
 
 __author__ = "Ruo-Ze Liu"
 
@@ -112,8 +129,28 @@ TRAIN_ITERS = MAX_EPISODES * ACTOR_NUMS * PARALLEL
 USE_UPDATE_LOCK = False
 # 2026-11-17：难度原先写死 1。D1 对 SL 初始化太容易（胜率 0.8–1.0 饱和），
 # 无法作为 A/B 判据。做成开关，默认仍为 1（历史可比）。
-DIFFICULTY = int(os.environ.get("MAS_RL_DIFFICULTY", "1"))
-ONLY_UPDATE_BASELINE = False
+# 2026-12-03：难度必须显式指定，禁止默认值。
+# D1 reward 饱和（100%胜、无学习信号），历史消融曾因漏设掉回 d1 全部作废。
+# require_difficulty() 在训练入口强制校验；模块级保留 None 哨兵，避免误伤
+# 只 import 辅助函数的测试脚本。
+def require_difficulty():
+    raw = os.environ.get("MAS_RL_DIFFICULTY", None)
+    if raw is None or str(raw).strip() == "":
+        raise RuntimeError(
+            "MAS_RL_DIFFICULTY 未设置：RL 训练必须显式指定难度（通常用 3）。"
+            "禁止使用默认值——d1 reward 饱和会导致训练无学习信号。")
+    try:
+        v = int(raw)
+    except ValueError:
+        raise RuntimeError("MAS_RL_DIFFICULTY 非法值: %r（需整数，通常 3）" % raw)
+    if not (1 <= v <= 7):
+        raise RuntimeError("MAS_RL_DIFFICULTY 越界: %d（应为 1-7，训练通常用 3）" % v)
+    print("[guard] MAS_RL_DIFFICULTY=%d (显式指定，已校验)" % v, flush=True)
+    return v
+
+DIFFICULTY = int(os.environ.get("MAS_RL_DIFFICULTY", "3")) if os.environ.get("MAS_SKIP_DIFFICULTY_GUARD", "0") == "1" else 3  # 模块级默认=3(非1)；真实训练由test()强制校验
+
+ONLY_UPDATE_BASELINE = os.environ.get("MAS_RL_VALUE_ONLY", "0") == "1"  # [s3] value pretrain
 SAVE_LATEST = False
 # 第 97 轮（DS，Kimi 启动前提醒 1.2）：按"统计块"存 ckpt。
 # `SAVE_LATEST` 的分支全部写 `model_path + ".pth"` 同一个路径，
@@ -125,7 +162,7 @@ BASELINE_WEIGHT = 1
 # 便于做 1e-6 / 3e-6 的 A/B；改默认必须写进 manifest，否则历史结果不可比。
 from alphastarmini.lib.utils import validate_lr as _validate_lr
 LR = _validate_lr(os.environ.get("MAS_RL_LR", "1e-6"))
-WEIGHT_DECAY = 1e-5
+WEIGHT_DECAY = float(os.environ.get("MAS_RL_WD", "1e-5"))  # [WD] 可配，默认原值
 
 MAX_TIME_FOR_TRAINING = 60 * 60 * 24 * 7
 
@@ -150,7 +187,20 @@ MAX_FRAMES = int(os.environ.get("MAS_MAX_FRAMES", MAX_FRAMES))
 TRAIN_ITERS = MAX_EPISODES * ACTOR_NUMS * PARALLEL
 
 USE_MIDDLE_REWARD = False
+
+# [DENSE REWARD v2] 2026-12-07: 有符号战损差（killed-lost），DI-Star 风格
+# 0=关, 1=开(带时间因子), 2=开(无时间因子)
+MAS_DENSE_REWARD = int(os.environ.get("MAS_DENSE_REWARD", "0") or "0")
+MAS_DENSE_W = float(os.environ.get("MAS_DENSE_W", "1.0") or "1.0")
+MAS_DENSE_SCALE = float(os.environ.get("MAS_DENSE_SCALE", "3000.0") or "3000.0")
+
+# [REWARD SPREAD] 2026-12-06 夜间：把终局 ±1 均摊到最后 K 步，提高信号密度
+# 1=关（默认），K>1=均摊到 K 步；总回报不变
+MAS_REWARD_SPREAD = int(os.environ.get("MAS_REWARD_SPREAD", "1") or "1")
 USE_DEFINED_REWARD_AS_REWARD = False
+# [DRAW REWARD ZERO] 12-04用户裁定: 训练reward平局给0(AlphaStar/DI-Star标准三值)
+# 默认0保持旧行为(平局=killed_points/4000),设1时平局=0,便于同批对照
+TRAIN_REWARD_DRAW0 = os.environ.get("MAS_TRAIN_REWARD_DRAW0", "0") == "1"
 USE_RESULT_REWARD = True
 REWARD_SCALE = 1e-3
 WINRATE_SCALE = 2
@@ -195,7 +245,8 @@ IS_TRAINING = True
 
 WIN_THRESHOLD = 4000
 USE_OPPONENT_STATE = False
-NO_REPLAY_LEARN = True
+NO_REPLAY_LEARN = os.environ.get("MAS_RL_PSEUDO", "0") != "1"  # [pseudo] 默认True保持历史
+print("[pseudo] NO_REPLAY_LEARN=%s" % NO_REPLAY_LEARN, flush=True)
 NEED_SAVE_RESULT = True
 
 NOW = datetime.datetime.now()
@@ -424,6 +475,25 @@ class ActorVSComputer:
                             if player_bo is not None:
                                 del player_bo
                             player_bo = []
+                            # [MAS_BO_TAG_DEDUP] episode级：用开局已有的我方单位tag初始化，
+                            # 否则开局12个Probe会被误记为"新建造"
+                            ever_seen_tags = set()
+                            if _MAS_BO_TAG_DEDUP:
+                                from pysc2.lib.features import FeatureUnit as _FU
+                                _raw0 = home_obs.observation.raw_units
+                                _my0 = _raw0[_raw0[:, _FU.alliance] == 1]
+                                ever_seen_tags.update(int(t) for t in _my0[:, _FU.tag])
+                            # [pseudo_v2] episode 级 tracker reset
+                            if _MAS_PSEUDO_BUILTUNIT_V2:
+                                _bu_tracker.reset()
+                            if _MAS_PSEUDO_BATTLE:
+                                _battle_tracker.reset()
+                            # [bo_v2] 每局随机抽一条真实replay当Z
+                            if _MAS_BO_V2 and _MAS_BO_Z_REPLAY and _Z_POOL:
+                                _z_events = random.choice(_Z_POOL)
+                                _bo_tracker.set_target(_z_events)
+                            elif _MAS_BO_V2:
+                                _bo_tracker.reset()
 
                             # default outcome is 0 (means draw)
                             outcome = 0
@@ -433,6 +503,7 @@ class ActorVSComputer:
 
                             # points for defined reward
                             points, last_points = 0, None
+                            last_trade, dense_sum = None, 0.0
 
                             # in one episode (game)
                             start_episode_time = time()  # in seconds.
@@ -504,8 +575,44 @@ class ActorVSComputer:
                                 print("step_mul(冻结为常量):", STEP_MUL) if debug else None
 
                                 with torch.no_grad():
+                                    # TODO[DS二次]: profile=minimal 且 USE_KL=0 时这份 teacher 前向是浪费；
+                                    # 但 teacher_logits 无条件存进 Trajectory(:850)，official 的 KL 需要它，
+                                    # 跳过会牵动轨迹构造与校验。SC2 步进是主开销，收益小，暂不优化。
                                     teacher_logits = self.teacher.step_based_on_actions(state, player_memory, player_action, player_select_units_num)
                                     print("teacher_logits:", teacher_logits) if debug else None
+                                    # [distill] 【已否证 2026-11-29，勿启用】
+                                    # 两轮143种子实测：W=3 +0.9pp p=0.872、W=10 +0.7pp p=0.904，都是零效果；
+                                    # 且蒸馏权重叠加推理干预反而 79.0%→73.4%(-5.6pp)，是负资产。
+                                    # 根因：KL量级0.000046被VTrace 0.221淹没4800倍，KL匹配分布≠强化目标动作。
+                                    # 唯一有效方案：原始SL权重 + MAS_HYBRID=1 doctrine bias=3.0（79.0%）。
+                                    # 保留开关仅为复现否证实验，生产环境务必保持默认0。
+                                    _dw = os.environ.get("MAS_DISTILL_DOCTRINE", "0").strip()
+                                    if _dw == "1":  # [distill]
+                                        try:
+                                            import sys as _sys
+                                            _sys.path.insert(0, os.path.join(os.path.expanduser("~"), "mini-AlphaStar", "experiments", "hybrid"))
+                                            from commander_v3 import state_from_obs, pick_command
+                                            from arbiter import ACTIONS
+                                            from doctrine import decide_bits
+                                            _st = state_from_obs(home_obs.observation)
+                                            _bits = decide_bits(t=_st["t_s"], used=_st["used"], cap=_st["cap"],
+                                                                workers=_st["workers"], army=_st["army"], gw=_st["gw"],
+                                                                minerals=_st["minerals"], pylons=_st["pylons"])
+                                            _cmd, _name = pick_command(_bits)
+                                            if _cmd is not None:
+                                                _key = ("build:" + _cmd.target) if _cmd.kind == "build" else _cmd.kind
+                                                _ids = sorted(ACTIONS.get(_key, set()))
+                                                _w = float(os.environ.get("MAS_DISTILL_W", "3.0"))
+                                                _at = teacher_logits.action_type
+                                                _idx = torch.tensor(_ids, dtype=torch.long, device=_at.device)
+                                                _idx = _idx[(_idx >= 0) & (_idx < _at.shape[-1])]
+                                                if _idx.numel() > 0:
+                                                    teacher_logits.action_type = _at + torch.zeros_like(_at).index_fill_(-1, _idx, _w)
+                                            if not hasattr(self, "_distill_log_n") or self._distill_log_n < 3:  # [distill]
+                                                self._distill_log_n = getattr(self, "_distill_log_n", 0) + 1
+                                                print("[distill] cmd=%s bits=%s ids=%s w=%s" % (_name, _bits, _ids if _cmd is not None else [], os.environ.get("MAS_DISTILL_W","3.0")), flush=True)
+                                        except Exception as _e:
+                                            print("[distill] hook failed: %r" % (_e,), flush=True)
 
                                 env_actions = [player_function_call]
 
@@ -547,14 +654,46 @@ class ActorVSComputer:
                                 is_final = home_next_obs.last()
 
                                 # calculate the build order
-                                player_bo = L.calculate_build_order(player_bo, home_obs.observation, home_next_obs.observation)
+                                # [MAS_BO_TAG_DEDUP] =1 用tag历史去重，避免采气进出污染BO
+                                _bu_new_types = []
+                                if _MAS_BO_TAG_DEDUP:
+                                    # [pseudo_v2] 收集本步新造种类(built_unit v2用)
+                                    if _MAS_PSEUDO_BUILTUNIT_V2 or _MAS_BO_V2:  # [bo_v2] 两个奖励都需要新单位信息
+                                        from pysc2.lib.features import FeatureUnit as _FU2
+                                        _raw_bu = home_next_obs.observation["raw_units"]
+                                        _my_bu = _raw_bu[_raw_bu[:, _FU2.alliance] == 1]
+                                        _bu_new_units = [(int(ut), (round(float(x),1), round(float(y),1)))
+                                                         for t, ut, x, y in zip(_my_bu[:, _FU2.tag], _my_bu[:, _FU2.unit_type], _my_bu[:, _FU2.x], _my_bu[:, _FU2.y])
+                                                         if int(t) not in ever_seen_tags]
+                                        _bu_new_types = [ut for ut, pos in _bu_new_units]
+                                    player_bo = L.calculate_build_order_by_tag(player_bo, ever_seen_tags, home_obs.observation, home_next_obs.observation)
+                                else:
+                                    player_bo = L.calculate_build_order(player_bo, home_obs.observation, home_next_obs.observation)
                                 print("player build order:", player_bo) if debug else None
 
                                 # calculate the unit counts of bag
-                                player_ucb = None  # L.calculate_unit_counts_bow(home_obs.observation).reshape(-1).numpy().tolist()
+                                player_ucb = (L.calculate_unit_counts_bow(home_obs.observation).reshape(-1).numpy().tolist()
+                                  if not NO_REPLAY_LEARN else None)  # [pseudo]
 
                                 game_loop = home_obs.observation.game_loop[0]
                                 print("game_loop", game_loop) if debug else None
+
+                                # [pseudo_v2] 伪奖励预计算到独立字段（不进winloss reward）
+                                _pseudo_bo_reward = 0.0
+                                _pseudo_bu_reward = 0.0
+                                if _MAS_BO_V2:
+                                    for _ut, _pos in _bu_new_units:
+                                        _pseudo_bo_reward += _bo_tracker.step(_ut, _pos)
+                                if _MAS_PSEUDO_BUILTUNIT_V2:
+                                    _pseudo_bu_reward = _bu_tracker.step(_bu_new_types, game_loop)
+                                # battle/unit_loss 暂不接loss（无专属baseline），保留计算供调试
+                                _pseudo_battle_debug = 0.0
+                                if _MAS_PSEUDO_BATTLE:
+                                    _sc = home_next_obs.observation.get("score_by_category", None)
+                                    if _sc is not None:
+                                        _km = float(np.sum(_sc["killed_minerals"]))
+                                        _kv = float(np.sum(_sc["killed_vespene"]))
+                                        _pseudo_battle_debug = _battle_tracker.step(_km, _kv, None)
 
                                 # 2026-11-20：宏观指标时序采样（每 15 游戏秒一次）。
                                 # 供 experiments/macro_metrics.py 计算 APU/PBR/RUR/TR；
@@ -613,12 +752,40 @@ class ActorVSComputer:
 
                                 points = get_points(home_next_obs)
 
-                                if USE_MIDDLE_REWARD:
+                                if MAS_DENSE_REWARD and not is_final:
+                                    _o2 = home_next_obs.observation
+                                    _sbc2 = _o2['score_by_category']
+                                    _k = float(np.sum(_sbc2['killed_minerals']) + np.sum(_sbc2['killed_vespene']))
+                                    _l = float(np.sum(_sbc2['lost_minerals']) + np.sum(_sbc2['lost_vespene']))
+                                    _trade = _k - _l
+                                    _d = 0.0 if last_trade is None else (_trade - last_trade)
+                                    last_trade = _trade
+                                    if MAS_DENSE_REWARD == 1:
+                                        _gl2 = float(np.sum(home_next_obs.observation['game_loop']))
+                                        if _gl2 < 10000: _tf = 1.0
+                                        elif _gl2 < 20000: _tf = 0.5
+                                        elif _gl2 < 30000: _tf = 0.25
+                                        else: _tf = 0.0
+                                    else:
+                                        _tf = 1.0
+                                    reward = MAS_DENSE_W * _d / MAS_DENSE_SCALE * _tf
+                                    dense_sum += reward
+                                elif USE_MIDDLE_REWARD:
                                     if last_points is not None:
                                         reward = points - last_points
                                     else:
                                         reward = 0.
                                 last_points = points
+                                if os.environ.get("MAS_SCORE_TRACE","0")=="1" and (self.step_count % 200 == 0):
+                                    _o3 = home_next_obs.observation
+                                    _sbc3 = _o3['score_by_category']
+                                    _sc3 = _o3['score_cumulative']
+                                    print('[SCORE] gl=%s col=%s kill=%s lost=%s food=%s'
+                                          % (float(game_loop),
+                                             int(np.sum(_sc3['collected_minerals'])),
+                                             int(np.sum(_sbc3['killed_minerals'])),
+                                             int(np.sum(_sbc3['lost_minerals'])),
+                                             int(_o3['player']['food_used'])), flush=True)
 
                                 if is_final:
                                     game_outcome = home_next_obs.reward
@@ -628,6 +795,18 @@ class ActorVSComputer:
                                     killed_vespene = np.sum(o['score_by_category']['killed_vespene'])
 
                                     killed_points = float(killed_minerals + killed_vespene)
+                                    if MAS_DENSE_REWARD and os.environ.get("MAS_SCORE_TRACE","0")=="1":
+                                        print("[DENSE-EP] outcome=%s dense_sum=%.3f kill=%s lost=%s" % (
+                                            game_outcome, dense_sum,
+                                            int(killed_minerals), int(np.sum(o['score_by_category']['lost_minerals']))), flush=True)
+                                    if os.environ.get("MAS_SCORE_TRACE","0")=="1":
+                                        _os = home_next_obs.observation
+                                        print("[FINAL-SCORE] outcome=%s kill=%s lost=%s col=%s gl=%s" % (
+                                            game_outcome,
+                                            int(np.sum(_os['score_by_category']['killed_minerals'])),
+                                            int(np.sum(_os['score_by_category']['lost_minerals'])),
+                                            int(np.sum(_os['score_cumulative']['collected_minerals'])),
+                                            _os['game_loop']), flush=True)
 
                                     del killed_minerals, killed_vespene, o
 
@@ -650,8 +829,10 @@ class ActorVSComputer:
 
                                     if not USE_DEFINED_REWARD_AS_REWARD:
                                         reward = float(outcome)
-                                        if outcome == 0:
+                                        if outcome == 0 and not TRAIN_REWARD_DRAW0:
                                             reward = killed_points / float(WIN_THRESHOLD)
+                                        # [DRAW REWARD ZERO] MAS_TRAIN_REWARD_DRAW0=1时
+                                        # 平局reward保持outcome=0.0,不再按击杀给正分
 
                                     print("agent_{:d} get final reward".format(self.idx), reward) if 1 else None
                                     # ---- 第 73 轮（GLM，Kimi-13）：native 与 custom 分开记 ----
@@ -671,7 +852,15 @@ class ActorVSComputer:
                                     # 第 97 轮（DS，Kimi 1.3）：队列同时带 native 与 custom。
                                     # 统计用 native（真胜），但奖励仍走 custom（平局击杀>4000 记 +1），
                                     # 所以必须**两个都记**：若 custom 涨而 native 不涨，那是刷击杀，不是学赢。
-                                    self.q_winloss.put((int(native_outcome), int(final_outcome)))
+                                    # [pv tracking][DS 12-03] 带本局最后一步的 policy_version，
+                                    # 让 PS 能记录胜率窗口跨了多少模型版本
+                                    _pv_for_winloss = -1
+                                    try:
+                                        if self._batch_srv is not None:
+                                            _pv_for_winloss = int(self._batch_srv.read_policy_version())
+                                    except Exception:
+                                        pass
+                                    self.q_winloss.put((int(native_outcome), int(final_outcome), _pv_for_winloss))
                                     # 第 86 轮（DS，#93）：G6 的**触发开关**。
                                     # 正常运行时两个 put 间隔是微秒级，points 侧永远不会 Empty，
                                     # 于是"错位"这条路径**测不出来**（这正是它活着这么久的原因）。
@@ -732,16 +921,21 @@ class ActorVSComputer:
                                     player_select_units_num=player_select_units_num,
                                     entity_num=entity_num,
                                     build_order=player_bo,
-                                    z_build_order=None,  # we change it to the sampled build order
-                                    unit_counts=None,     # player_ucb,  # player_ucb,
-                                    z_unit_counts=None,  # player_ucb,  # we change it to the sampled unit counts
+                                    z_build_order=(player_bo if not NO_REPLAY_LEARN else None),  # [pseudo]
+                                    unit_counts=(player_ucb if not NO_REPLAY_LEARN else None),  # [pseudo]
+                                    z_unit_counts=(player_ucb if not NO_REPLAY_LEARN else None),  # [pseudo]
                                     game_loop=game_loop,
                                     last_list=last_list,
+                                    # [pseudo_v2] 预计算伪奖励（独立baseline用，不进winloss reward）
+                                    r_bo_v2=(_pseudo_bo_reward if _MAS_BO_V2 else 0.0),
+                                    r_bu_v2=(_pseudo_bu_reward if _MAS_PSEUDO_BUILTUNIT_V2 else 0.0),
+                                    is_padding=False,
                                 )
 
                                 del state, baseline_state, player_memory, z
                                 del action_masks, unit_type_entity_mask, player_logits, teacher_logits
                                 del player_select_units_num, entity_num
+                                _last_r = float(reward)
                                 del reward, game_loop
                                 if last_list is not None:
                                     del last_list
@@ -749,6 +943,12 @@ class ActorVSComputer:
                                 if self.is_training:
                                     print('is_final_trajectory', is_final_trajectory) if debug else None
                                     trajectory.append(traj_step)
+                                    if MAS_REWARD_SPREAD > 1 and is_final and len(trajectory) > 1:
+                                        _K = min(MAS_REWARD_SPREAD, len(trajectory))
+                                        for _i in range(len(trajectory) - _K, len(trajectory)):
+                                            trajectory[_i] = trajectory[_i]._replace(reward=_last_r / _K)
+                                        if os.environ.get("MAS_SPREAD_TRACE", "0") == "1":
+                                            print("[SPREAD] K=%d last_r=%.3f sum=%.3f" % (_K, _last_r, _last_r), flush=True)
                                 del traj_step
                                 self.step_count += 1
 
@@ -785,6 +985,12 @@ class ActorVSComputer:
                                 del player_action, player_new_memory
 
                                 if self.is_training and len(trajectory) >= AHP.sequence_length:                    
+                                    # [FLOW PROBE] actor送出前: 检查这批段里reward是否含非零
+                                    if os.environ.get("MAS_FLOW_PROBE", "0") == "1" and self.idx == 0:
+                                        _rs = [float(t.reward) for t in trajectory]
+                                        _nz = sum(1 for x in _rs if x != 0)
+                                        print("[FLOW-ACTOR] send n=%d reward非零=%d 值=%s"
+                                              % (len(_rs), _nz, [x for x in _rs if x != 0][:5]), flush=True)
                                     trajectories = RU.stack_namedtuple(trajectory)
                                     del trajectory
 
@@ -814,11 +1020,11 @@ class ActorVSComputer:
                                             if _dump and self.idx == 0 and not os.path.exists(_dump):
                                                 try:
                                                     # ---- 第 66 轮：落**一整批**轨迹，不是一条 ----
-                                                    # 为什么：`rl_loss` 里的 `AHP.sequence_length × AHP.batch_size`
+                                                    # 为什么：`rl_loss` 里的 `AHP.sequence_length × AHP.learner_batch_size`
                                                     # 是硬编码的（= 8 × 8），所以离线复算六头 rho 必须
                                                     # 凑够 `batch_size` 条轨迹，否则形状永远对不上
                                                     # （第 64 轮四次失败的根因，见 DS11 §64.13）。
-                                                    _need = int(AHP.batch_size)
+                                                    _need = int(AHP.learner_batch_size)
                                                     if not hasattr(self, "_dump_buf"):
                                                         self._dump_buf = []
                                                     if len(self._dump_buf) < _need:
@@ -893,6 +1099,46 @@ class ActorVSComputer:
                                 if self.max_frames_per_episode and episode_frames >= self.max_frames_per_episode:
                                     print("Beyond the max_frames_per_episode, break!")
                                     break
+
+                            # ---- [P3 FIX] 终局段单独成段，禁止跨局拼接 ----
+                            # :428 的 trajectory=[] 在 opponent 循环之前（每对手一次），
+                            # 而 :922 只在 len>=8 送段、送后清空；while not is_final 退出时
+                            # 残留的 1-7 步（含 is_final=True、唯一带 reward 的步）
+                            # 会在下一局继续累加，拼成跨局段（state/reward 错位、
+                            # LSTM hidden 不连续、discount 截断失效）。
+                            # 修法：episode 结束时把尾段 padding 到 8 步，padding 步
+                            # masks=0（官方语义 "0 if final_step"）→ 被 VTrace/UPGO/KL/熵
+                            # 自动屏蔽，无需改 17 处 sequence_length 硬编码。
+                            # 开关：MAS_P3_FIX=0 可关闭，便于同批对照。
+                            if os.environ.get("MAS_P3_FIX", "1") == "1" and \
+                                    self.is_training and 0 < len(trajectory) < AHP.sequence_length:
+                                _r = len(trajectory)
+                                _pad_n = AHP.sequence_length - _r
+                                _tmpl = trajectory[-1]
+                                for _i in range(_pad_n):
+                                    trajectory.append(_tmpl._replace(
+                                        is_final=True,
+                                        reward=0.0,
+                                        masks=[0, 0, 0, 0, 0, 0],
+                                        r_bo_v2=0.0,
+                                        r_bu_v2=0.0,
+                                        is_padding=True,
+                                    ))
+                                if os.environ.get("MAS_P3_TRACE", "0") == "1":
+                                    _rs = [float(t.reward) for t in trajectory]
+                                    _nz = sum(1 for x in _rs if x != 0)
+                                    _pos = [i for i, x in enumerate(_rs) if x != 0]
+                                    print("[P3-REWARD] actor=%d real=%d pad=%d 非零=%d 位置=%s"
+                                          % (self.idx, _r, _pad_n, _nz, _pos), flush=True)
+                                _segs = RU.stack_namedtuple(trajectory)
+                                if _segs is not None and self.player.learner is not None \
+                                        and self.player.learner.is_running:
+                                    self.player.learner.send_trajectory(_segs)
+                                    if os.environ.get("MAS_P3_TRACE", "0") == "1":
+                                        print("[P3-SEG] actor=%d real=%d pad=%d total=%d"
+                                              % (self.idx, _r, _pad_n, AHP.sequence_length), flush=True)
+                                trajectory = []
+                                del _segs, _tmpl, _r, _pad_n
 
                             # if False:
                             #     with self.results_lock:
@@ -1178,7 +1424,7 @@ def Batch_Server_Worker(srv, model_learner, device, ready_ev, idle_timeout=120.0
         print("[batch_server] 异常退出: %r" % e, flush=True)
 
 
-def Worker(synchronizer, rank, optimizer, q_winloss, q_points, v_steps, use_cuda_device, model_learner, device_learner, log_path, model_teacher=None, device_teacher=None, batch_srv=None, pub_lock=None, pv=None):
+def Worker(synchronizer, rank, optimizer, q_winloss, q_points, v_steps, use_cuda_device, model_learner, device_learner, log_path, model_teacher=None, device_teacher=None, batch_srv=None, pub_lock=None, pv=None, sum_update_norm=None):
     torch.manual_seed(RANDOM_SEED + rank)
 
     # ---- 第 24 轮：spawn 子进程必须自己把 absl flags 解析掉 ----
@@ -1220,6 +1466,19 @@ def Worker(synchronizer, rank, optimizer, q_winloss, q_points, v_steps, use_cuda
     # FIX(T0): 原实现 `str(rank)` 在 rank>=4 时会取到不存在的 cuda:4..7，
     # 且 rank>=8 分支 `(rank-8)%7+1` 同样越界 -> 真实训练配置下必然报错。
     cuda_device = pick_cuda_device(rank, use_cuda_device)
+    # 2026-12-08: 把进程的"当前设备"显式设到自己的卡上。
+    # 不设的话默认是 cuda:0，任何 CUDA 初始化（上下文+kernel ≈1.13GB）都记在 GPU0 上，
+    # 18 个进程 × 1.13GB ≈ 20GB 白白占住 GPU0。
+    if use_cuda_device and torch.cuda.is_available() and str(cuda_device).startswith('cuda:'):
+        try:
+            torch.cuda.set_device(int(str(cuda_device).split(':')[1]))
+        except Exception as _e:
+            print('[DEV] set_device 失败:', _e, flush=True)
+    if os.environ.get('MAS_ALLOC_DBG','0')=='1':
+        import torch as _t
+        print('[ALLOC] rank=%d 设备=%s  进Worker时 GPU0分配=%.1fMB 当前device=%d'
+              % (rank, cuda_device, _t.cuda.memory_allocated(0)/1048576.0,
+                 _t.cuda.current_device()), flush=True)
 
     league = League(
         initial_agents={
@@ -1232,6 +1491,10 @@ def Worker(synchronizer, rank, optimizer, q_winloss, q_points, v_steps, use_cuda
         league_exploiters=0)
 
     # we only call the first process (rank 0) to save the loss info
+    if os.environ.get('MAS_ALLOC_DBG','0')=='1':
+        import torch as _t
+        print('[ALLOC] rank=%d 建完联盟后 GPU0分配=%.1fMB'
+              % (rank, _t.cuda.memory_allocated(0)/1048576.0), flush=True)
     if rank == 0:
         need_save_result = NEED_SAVE_RESULT
     else:
@@ -1265,7 +1528,8 @@ def Worker(synchronizer, rank, optimizer, q_winloss, q_points, v_steps, use_cuda
             player.agent.set_rl_training(IS_TRAINING)
 
             buffer_lock = threading.Lock()
-            learner = Learner(player, rank, v_steps, cuda_device, optimizer=optimizer, global_model=model_learner, 
+            learner = Learner(player, rank, v_steps, cuda_device, optimizer=optimizer, global_model=model_learner,
+                              sum_update_norm=sum_update_norm,
                               max_time_for_training=MAX_TIME_FOR_TRAINING, lr=LR, 
                               weight_decay=WEIGHT_DECAY, baseline_weight=BASELINE_WEIGHT, is_training=IS_TRAINING, 
                               buffer_lock=buffer_lock, writer=writer, use_opponent_state=USE_OPPONENT_STATE,
@@ -1282,7 +1546,35 @@ def Worker(synchronizer, rank, optimizer, q_winloss, q_points, v_steps, use_cuda
                               pub_lock=pub_lock, policy_version=pv)
             learners.append(learner)
 
-            teacher = get_supervised_agent(player.race, model_type="sl", restore=True, device=cuda_device)
+            # ==== 2026-12-11 教师锚点显式化（MAS_RL_TEACHER_PATH）====
+            # 原实现：get_supervised_agent 默认 path="./model/" + 文件名词典序取最后一个
+            #   ⇒ 往 model/ 里放任何一个新 sl_*.pth 就会静默改变 KL 的锚点（可复现性炸弹）。
+            # 新优先级：MAS_RL_TEACHER_PATH（精确文件）> MAS_RL_INIT_MODEL（复用起点）> 旧逻辑
+            #   + 无论哪支，启动时打印绝对路径与 sha256 前 8 位，便于肉眼审计。
+            _tfile = os.environ.get("MAS_RL_TEACHER_PATH") or os.environ.get("MAS_RL_INIT_MODEL") or ""
+            if _tfile and os.path.isfile(_tfile):
+                _abs = os.path.abspath(_tfile)
+                try:
+                    _h = hashlib.sha256(open(_abs, "rb").read()).hexdigest()[:8]
+                except Exception:
+                    _h = "n/a"
+                _init_abs = os.path.abspath(os.environ.get("MAS_RL_INIT_MODEL", "")) if os.environ.get("MAS_RL_INIT_MODEL") else "(未设置)"
+                print("[TEACHER] path=%s sha256=%s" % (_abs, _h), flush=True)
+                print("[TEACHER] init=%s" % _init_abs, flush=True)
+                teacher = get_supervised_agent(player.race, device=cuda_device,
+                                               path="./model/", model_type="sl", restore=False)
+                _sd = torch.load(_abs, map_location=cuda_device)
+                _missing, _unexpected = teacher.agent_nn.model.load_state_dict(_sd, strict=False)
+                print("[TEACHER] loaded exact file; missing_keys=%d unexpected_keys=%d"
+                      % (len(list(_missing)), len(list(_unexpected))), flush=True)
+                del _sd
+            else:
+                if _tfile:
+                    raise RuntimeError(
+                        "[TEACHER] MAS_RL_TEACHER_PATH/INIT_MODEL 指向的文件不存在: %r" % _tfile)
+                print("[TEACHER][WARN] 未指定显式路径，回退到 ./model/ 字典序取最后（有漂移风险）", flush=True)
+                teacher = get_supervised_agent(player.race, model_type="sl", restore=True, device=cuda_device)
+
             teacher.set_rl_training(IS_TRAINING)
             # 第 64 轮（Kimi-06）：teacher 是**固定的参考分布**，必须 eval。
             # train 模式下 BN 会用单样本统计量，teacher_logits 会随每个状态抖动，
@@ -1424,7 +1716,79 @@ def _safe_scalar(writer, tag, value, step):
         print("[tb] 跳过写入 %s（%s）" % (tag, e), flush=True)
 
 
-def Parameter_Server(synchronizer, q_winloss, q_points, v_steps, use_cuda_device, model, log_path, model_path):
+def Parameter_Server(synchronizer, q_winloss, q_points, v_steps, use_cuda_device, model, log_path, model_path,
+                      sum_update_norm=None):
+    # HY_RESUME_V2: 三档续训——PS 存盘时附带写 meta.json（计量/溯源/统计）+ opt 文件
+    import json as _json
+
+    _resume_mode = os.environ.get("MAS_RESUME_MODE", "none")
+    _base_steps = float(os.environ.get("MAS_RESUME_BASE_STEPS", "0") or 0)
+    _base_updates = int(os.environ.get("MAS_RESUME_BASE_UPDATES", "0") or 0)
+    _base_wall = float(os.environ.get("MAS_RESUME_BASE_WALL", "0") or 0)
+    _round_no = int(os.environ.get("MAS_RESUME_ROUND", "1") or 1)
+    _run_t0 = time()
+
+    def _save_with_meta(_path, extra=None):
+        """存权重 + sidecar meta + opt（档2）。主 checkpoint 格式永不变。
+        extra: EMA选模附加字段（ema/windows/episode/best_by）。"""
+        with synchronizer:
+            torch.save(model.state_dict(), _path)
+        try:
+            _sd = model.state_dict()
+            _n = sum(v.numel() for v in _sd.values())
+            _norm = float(sum(float(v.float().norm(2) ** 2)
+                              for v in _sd.values() if v.is_floating_point()) ** 0.5)
+            _meta = {
+                # A. 计量
+                # HY26 fix: v_steps 已是全局累计(恢复时载入上轮total+本轮递增)，
+                # 不能再加 _base_steps，否则每轮翻倍(实测比值精确=2.000000)。
+                "total_steps": float(v_steps.value),
+                "total_wall_time_sec": _base_wall + (time() - _run_t0),
+                "total_optimizer_updates": _base_updates,
+                "rounds_completed": _round_no,
+                "steps_this_round": max(0.0, float(v_steps.value) - _base_steps),
+                "wall_this_round": time() - _run_t0,
+                # B. 溯源
+                "checkpoint": os.path.basename(_path),
+                "weight_l2_norm": _norm,
+                "weight_param_count": _n,
+                "schema_version": 2,
+                # D. 配置快照
+                "seed": RANDOM_SEED,
+                "par": int(os.environ.get("MAS_PARALLEL", "0") or 0),
+                "actor_nums": int(os.environ.get("MAS_ACTOR_NUMS", "0") or 0),
+                "lr": LR,
+                "batch_acting": os.environ.get("MAS_BATCH_ACTING", "0"),
+                "notify_mode": os.environ.get("MAS_NOTIFY", "sem"),
+                "git_head": os.environ.get("MAS_GIT_HEAD", ""),
+                "timestamp": time(),
+                "resume_mode": _resume_mode,
+                # C. PS统计（档2完整续训用；闭包可直接访问 PS 内变量）
+                "ps_stats": {
+                    "win_rate_list": list(win_rate_list),
+                    "mean_points_list": list(mean_points_list),
+                    "outcome_list": list(outcome_list),
+                    "points_list": list(points_list),
+                    "native_outcome_list": list(native_outcome_list),
+                    "max_win_rate": max_win_rate,
+                    "latest_win_rate": latest_win_rate,
+                    "max_mean_points": max_mean_points,
+                    "latest_mean_points": latest_mean_points,
+                },
+            }
+            if extra:
+                _meta.update(extra)
+            with io.open(_path + ".meta.json", "w", encoding="utf-8") as _mf:
+                _json.dump(_meta, _mf, ensure_ascii=False, indent=2)
+            # HY_RESUME_V2: 同时写固定 meta 路径（供 supervisor 下轮读取，与ckpt名解耦）
+            _fixed = os.environ.get("MAS_RESUME_META_OUT", "")
+            if _fixed and _fixed != _path + ".meta.json":
+                with io.open(_fixed, "w", encoding="utf-8") as _mf:
+                    _json.dump(_meta, _mf, ensure_ascii=False, indent=2)
+        except Exception as _e:
+            print("[meta] 写 meta 失败（不影响权重）: %r" % (_e,), flush=True)
+        # 档2 optimizer 由父进程在退出时写（PS 不持有 optimizer 引用）
+
     torch.manual_seed(RANDOM_SEED)
 
     # with synchronizer:
@@ -1437,10 +1801,43 @@ def Parameter_Server(synchronizer, q_winloss, q_points, v_steps, use_cuda_device
 
     update_counter = 0
     max_win_rate, latest_win_rate = 0., 0.
+    # [EMA选模][DS 12-03] 3窗加权选best，避免"单窗最高=噪声窗"
+    SELECT_MODE = os.environ.get("MAS_SELECT_MODE", "ema").strip().lower()
+    if SELECT_MODE not in ("ema", "legacy"):
+        raise RuntimeError("MAS_SELECT_MODE 非法值 %r，只接受 ema|legacy" % SELECT_MODE)
+    EMA_HYST = float(os.environ.get("MAS_EMA_HYST", "0.02"))  # 迟滞2pp
+    wr_hist = []            # 最近窗口胜率历史
+    pv_window = []          # [pv tracking] 当前窗口每局的policy_version
+    _last_sum_un = 0.0      # [pv tracking] 上窗口末的Σupdate_norm快照
+    best_ema = -1.0         # 历史最好EMA
+    best_meta_extra = {}    # 覆盖best时写入meta的附加信息
     max_mean_points, latest_mean_points = 0., 0.
     outcome_list, points_list = [], []          # custom（旧口径，保留用于对照）
     native_outcome_list = []                    # native（SC2 原生：1 胜 / 0 平 / -1 负）
     win_rate_list, mean_points_list = [], []
+    # HY_RESUME_V2: 档2 从 meta 恢复 PS 统计（存在则用，不存在保持空）
+    if _resume_mode == "full":
+        _mp = os.environ.get("MAS_RESUME_META", "")
+        if _mp and os.path.exists(_mp):
+            try:
+                with io.open(_mp, "r", encoding="utf-8") as _mf:
+                    _pm = _json.load(_mf).get("ps_stats", {})
+                win_rate_list = _pm.get("win_rate_list", [])
+                mean_points_list = _pm.get("mean_points_list", [])
+                outcome_list = _pm.get("outcome_list", [])
+                points_list = _pm.get("points_list", [])
+                native_outcome_list = _pm.get("native_outcome_list", [])
+                max_win_rate = float(_pm.get("max_win_rate", 0.))
+                max_mean_points = float(_pm.get("max_mean_points", 0.))
+                try:
+                    wr_hist = [float(x) for x in win_rate_list[-3:]]
+                    best_ema = float(_pm.get("best_ema", -1.0))
+                except Exception:
+                    wr_hist, best_ema = [], -1.0
+                print("[resume] PS统计已恢复: win_rate_list=%d 条 max_wr=%.3f"
+                      % (len(win_rate_list), max_win_rate), flush=True)
+            except Exception as _e:
+                print("[resume] PS统计恢复失败（保持空）: %r" % (_e,), flush=True)
 
     # 第 50 轮：队列超时可配（默认保持 1800 s，不改变既有行为）。
     # 原来硬编码 `60*30`：所有 actor 退出后，Parameter_Server 还要**空转等 30 min**
@@ -1473,8 +1870,7 @@ def Parameter_Server(synchronizer, q_winloss, q_points, v_steps, use_cuda_device
         if _row in _saved_rows:
             return
         _path = "%s_ep%03d.pth" % (model_path, (_row + 1) * static_num)
-        with synchronizer:
-            torch.save(model.state_dict(), _path)
+        _save_with_meta(_path)
         _saved_rows.add(_row)
         print("[ckpt] saved %s" % _path, flush=True)
 
@@ -1551,8 +1947,10 @@ def Parameter_Server(synchronizer, q_winloss, q_points, v_steps, use_cuda_device
             # 避免"改了父进程、子进程还是旧代码"时直接解包崩溃。
             if isinstance(_payload, tuple):
                 native_outcome, outcome = int(_payload[0]), int(_payload[1])
+                _pv_of_episode = int(_payload[2]) if len(_payload) >= 3 else -1
             else:
                 native_outcome, outcome = int(_payload), int(_payload)
+                _pv_of_episode = -1
             native_outcome_list.append(native_outcome)
             outcome_list.append(outcome)
             points_list.append(points)
@@ -1565,6 +1963,7 @@ def Parameter_Server(synchronizer, q_winloss, q_points, v_steps, use_cuda_device
             col = min(col, episode_outcome.shape[1] - 1)
 
             episode_outcome[row, col] = outcome
+            pv_window.append(_pv_of_episode)  # [pv tracking] 收集本局pv
             episode_native[row, col] = native_outcome
             print("episode_outcome", episode_outcome) if debug else None
 
@@ -1577,13 +1976,54 @@ def Parameter_Server(synchronizer, q_winloss, q_points, v_steps, use_cuda_device
                 _safe_scalar(writer, 'winrate/update_steps', win_rate, int(v_steps.value))
                 win_rate_list.append(format(win_rate, '.3f'))
 
-                if win_rate >= max_win_rate:
-                    with synchronizer:
-                        torch.save(model.state_dict(), model_path + ".pth")
-                    max_win_rate = win_rate
-                elif ONLY_UPDATE_BASELINE or SAVE_LATEST:
-                    with synchronizer:
-                        torch.save(model.state_dict(), model_path + ".pth")
+                # [pv tracking][DS 12-03] 记录窗口的pv跨度 + Σupdate_norm（真正的严重度指标）
+                _pv_valid = [x for x in pv_window if x >= 0]
+                _pv_min = min(_pv_valid) if _pv_valid else -1
+                _pv_max = max(_pv_valid) if _pv_valid else -1
+                _sum_un_delta = 0.0
+                if sum_update_norm is not None:
+                    _cur_sum = float(sum_update_norm.value)
+                    _sum_un_delta = max(0.0, _cur_sum - _last_sum_un)
+                    _last_sum_un = _cur_sum
+                print("[window] wr=%.3f pv=[%d..%d](span=%d) sum_update_norm=%.5f"
+                      % (win_rate, _pv_min, _pv_max,
+                         (_pv_max - _pv_min) if _pv_min >= 0 else -1, _sum_un_delta), flush=True)
+                _safe_scalar(writer, 'window/pv_span', float(_pv_max - _pv_min) if _pv_min >= 0 else -1.0, row + 1)
+                _safe_scalar(writer, 'window/sum_update_norm', _sum_un_delta, row + 1)
+                pv_window = []   # 清空，下一窗口重新收集
+
+                # always save last（DS: best 与 last 经常不是一个东西）
+                _save_with_meta(model_path + "_last.pth")
+
+                if SELECT_MODE == "legacy":
+                    if win_rate >= max_win_rate:
+                        _save_with_meta(model_path + ".pth")
+                        max_win_rate = win_rate
+                    elif ONLY_UPDATE_BASELINE or SAVE_LATEST:
+                        _save_with_meta(model_path + ".pth")
+                else:
+                    wr_hist.append(win_rate)
+                    if len(wr_hist) > 3:
+                        wr_hist.pop(0)
+                    if len(wr_hist) >= 3:
+                        _cur_ema = 0.5 * wr_hist[-1] + 0.3 * wr_hist[-2] + 0.2 * wr_hist[-3]
+                        print("[EMA] wr=%s ema=%.4f best=%.4f hyst=%.2f"
+                              % ([round(x, 3) for x in wr_hist], _cur_ema, best_ema, EMA_HYST), flush=True)
+                        if _cur_ema > best_ema + EMA_HYST:
+                            best_ema = _cur_ema
+                            max_win_rate = max(max_win_rate, win_rate)
+                            best_meta_extra = {
+                                "best_by": "ema3",
+                                "ema": round(_cur_ema, 6),
+                                "windows": [round(x, 6) for x in wr_hist],
+                                "episode": row + 1,
+                            }
+                            _save_with_meta(model_path + ".pth", extra=best_meta_extra)
+                    else:
+                        # 不足3窗：用last兜底，标注 best_by
+                        if not os.path.exists(model_path + ".pth"):
+                            _save_with_meta(model_path + ".pth", extra={
+                                "best_by": "last_too_short", "windows": [round(x, 6) for x in wr_hist]})
 
                 # 第 97 轮（DS，Kimi 1.2）：块级 ckpt，独立文件名
                 if SAVE_EVERY_BLOCK:
@@ -1597,6 +2037,21 @@ def Parameter_Server(synchronizer, q_winloss, q_points, v_steps, use_cuda_device
             single_native = episode_native[row]
             if not (single_native == (-1e9)).any():
                 native_win_rate = (single_native == 1).sum() / len(single_native)
+                # [WIN PROBE 12-04] 只读: 拆解custom胜率的来源
+                if os.environ.get("MAS_WIN_PROBE", "0") == "1":
+                    _c = episode_outcome[row]
+                    _n = single_native
+                    _p = episode_points[row]
+                    _valid = _n != (-1e9)
+                    _nw = int((_n == 1).sum()); _nd = int((_n == 0).sum()); _nl = int((_n == -1).sum())
+                    _cw = int((_c == 1).sum())
+                    _promoted = int(((_n != 1) & (_c == 1)).sum())
+                    _pp = _p[(_n != 1) & (_c == 1)]
+                    print("[WIN-PROBE] row=%d N=%d native_W/D/L=%d/%d/%d custom_W=%d promoted=%d "
+                          "promoted_pts_mean=%.0f custom_rate=%.3f native_rate=%.3f"
+                          % (row, int(_valid.sum()), _nw, _nd, _nl, _cw, _promoted,
+                             float(_pp.mean()) if _pp.size else -1.0,
+                             _cw/max(1,int(_valid.sum())), _nw/max(1,int(_valid.sum()))), flush=True)
                 print("Iter:", row, "win_rate(native):", native_win_rate, flush=True) if 1 else None
                 _safe_scalar(writer, 'winrate_native/every_' + str(static_num) + '_episodes',
                                   native_win_rate, row + 1)
@@ -1620,13 +2075,14 @@ def Parameter_Server(synchronizer, q_winloss, q_points, v_steps, use_cuda_device
                 _safe_scalar(writer, 'meanpoints/update_steps', mean_points, int(v_steps.value))
                 mean_points_list.append(format(mean_points, '.3f'))
 
+                # [FIX 12-04] mean_points 的 best 必须存独立文件，
+                # 不能共用 model_path + ".pth"（那是 win_rate EMA 的 best，
+                # 旧代码每窗覆盖一次，把 EMA 的 extra 字段和权重都冲掉了）
                 if mean_points >= max_mean_points:
-                    with synchronizer:
-                        torch.save(model.state_dict(), model_path + ".pth")
+                    _save_with_meta(model_path + "_meanbest.pth")
                     max_mean_points = mean_points
                 elif ONLY_UPDATE_BASELINE or SAVE_LATEST:
-                    with synchronizer:
-                        torch.save(model.state_dict(), model_path + ".pth")
+                    _save_with_meta(model_path + "_meanbest.pth")
 
                 if SAVE_EVERY_BLOCK:
                     _save_block(row)
@@ -1655,7 +2111,7 @@ def Parameter_Server(synchronizer, q_winloss, q_points, v_steps, use_cuda_device
         try:
             print("v_steps(samples)=%.0f  ≈ optimizer 更新数 %.0f（按 bs×seq 反算）"
                   % (v_steps.value,
-                     v_steps.value / max(1, AHP.batch_size * AHP.sequence_length)), flush=True)
+                     v_steps.value / max(1, AHP.learner_batch_size * AHP.sequence_length)), flush=True)
         except Exception:
             pass
         print("mean_points_list:", mean_points_list)
@@ -1692,6 +2148,81 @@ def Parameter_Server(synchronizer, q_winloss, q_points, v_steps, use_cuda_device
 
 
 def test(on_server=False, replay_path=None):
+    global DIFFICULTY
+    DIFFICULTY = require_difficulty()   # [guard] 训练入口强制校验，禁止默认难度
+    # [guard][DS二次] loss profile 也在入口 fail-fast，避免 60s 后在热路径才炸
+    _lp = os.environ.get("MAS_RL_LOSS_PROFILE", "").strip().lower()
+    if _lp not in ("minimal", "official"):
+        raise RuntimeError(
+            "MAS_RL_LOSS_PROFILE 必须是 minimal|official（当前=%r）。\n"
+            "  minimal  = winloss+VTrace 最小集\n"
+            "  official = 全部组件（历史行为）\n"
+            "  在启动命令里显式 export MAS_RL_LOSS_PROFILE=minimal 或 official。" % _lp)
+    print("[guard] MAS_RL_LOSS_PROFILE=%s (入口已校验)" % _lp, flush=True)
+
+    # [guard][DS诊断] MAS_GPU_LIST 强制校验（2026-12-03 用户要求）
+    # 背景：不设时 pick_cuda_device 用全部可见卡，worker 会落到 GPU0——
+    # GPU0 是 learner 的卡（device_learner 硬编码 cuda:0）+ batch server 副本，
+    # 默认 PARALLEL=16 时会 CUDA OOM（DS 实测：设 MAS_GPU_LIST=1,2,3 后 16worker 零 OOM）。
+    # 规则：①必须显式设置 ②禁止含 GPU0 ③单卡/共用GPU0 需显式逃生阀 MAS_ALLOW_LEARNER_GPU=1。
+    _gl_raw = os.environ.get("MAS_GPU_LIST", "").strip()
+    if _gl_raw == "":
+        raise RuntimeError(
+            "MAS_GPU_LIST 未设置：RL 训练必须显式指定 actor 用哪些 GPU。\n"
+            "  4卡机器标准配置：CUDA_VISIBLE_DEVICES=0,1,2,3 MAS_GPU_LIST=1,2,3"
+            "（GPU0 留给 learner 和 batch server）\n"
+            "  单卡/调试：MAS_GPU_LIST=0 且同时设 MAS_ALLOW_LEARNER_GPU=1（见下方逃生阀）")
+    try:
+        _gl = [int(x.strip()) for x in _gl_raw.split(",") if x.strip() != ""]
+    except ValueError:
+        raise RuntimeError("MAS_GPU_LIST 非法值 %r（需逗号分隔整数，如 1,2,3）" % _gl_raw)
+    if not _gl:
+        raise RuntimeError("MAS_GPU_LIST=%r 空列表，需至少一个 GPU 索引" % _gl_raw)
+    if any(g < 0 for g in _gl):
+        raise RuntimeError("MAS_GPU_LIST 含负数 %r，GPU 索引必须 >=0" % _gl_raw)
+    if len(set(_gl)) != len(_gl):
+        raise RuntimeError("MAS_GPU_LIST 含重复索引 %r" % _gl_raw)
+    if 0 in _gl:
+        _escape = os.environ.get("MAS_ALLOW_LEARNER_GPU", "0").strip() == "1"
+        if not _escape:
+            raise RuntimeError(
+                "MAS_GPU_LIST=%s 含 GPU0，但 GPU0 是 learner 卡（device_learner 硬编码 cuda:0）"
+                "+ batch server 副本，多卡高并行会 OOM。\n"
+                "  修复：改用 MAS_GPU_LIST=1,2,3（4卡机器标准配置）。\n"
+                "  若确实要在单卡/小并行下与 learner 共用 GPU0，需显式设 "
+                "MAS_ALLOW_LEARNER_GPU=1（高风险，仅限调试）。" % _gl_raw)
+        print("[guard][WARNING] MAS_GPU_LIST 含 GPU0 且 MAS_ALLOW_LEARNER_GPU=1："
+              "actor 与 learner/batch server 共用 GPU0，仅适合单卡小并行；高并行会 OOM。", flush=True)
+    print("[guard] MAS_GPU_LIST=%s (入口已校验)" % _gl_raw, flush=True)
+    # [snapshot][用户要求] 配置快照：把本轮生效配置写进 manifest，产物自证。
+    # 不用 YAML 改造，保留环境变量开关的灵活；启动时一次性落盘，之后不可变。
+    try:
+        import json as _json
+        _keys = ["MAS_RL_LOSS_PROFILE", "MAS_RL_DIFFICULTY", "MAS_RL_LR",
+                 "MAS_RL_INIT_MODEL", "MAS_RL_USE_TDLAMBDA", "MAS_VALUE_TD_LAMBDA",
+                 "MAS_RL_TDLAMBDA", "MAS_POLICY_VTRACE_LAMBDA", "MAS_VTRACE_LAMBDA",
+                 "MAS_RL_USE_UPGO", "MAS_RL_USE_KL", "MAS_RL_USE_ENTROPY",
+                 "MAS_RL_PSEUDO", "MAS_RL_PSEUDO_V2", "MAS_RL_BETA1",
+                 "MAS_RL_WD", "MAS_SEQ_SCALE", "MAS_BATCH_SCALE",
+                 "MAS_TRUST_R", "MAS_TRUST_EVERY", "MAS_BASELINE_DETACH",
+                 "MAS_RL_BASELINE_W", "MAS_STATIC_NUM", "MAS_RL_CLIP",
+                 "MAS_RL_CLIP_NORM", "MAS_TRAIN_REWARD_DRAW0",
+                 "MAS_PARALLEL", "MAS_ACTOR_NUMS", "MAS_ON_SERVER",
+                 "MAS_GPU_LIST", "MAS_ALLOW_LEARNER_GPU", "CUDA_VISIBLE_DEVICES"]
+        _snap = {k: os.environ.get(k, "") for k in _keys}
+        _snap["_written_at"] = strftime("%Y-%m-%d %H:%M:%S")
+        _snap["_note"] = "生效配置快照；空字符串=未显式设置(按profile默认值)"
+        _mdir = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))),
+                             "log")  # 四级: rl/ -> core/ -> alphastarmini/ -> 仓库根
+        if os.path.isdir(_mdir):
+            _mpath = os.path.join(_mdir, "config_snapshot_%s.json"
+                                  % strftime("%Y%m%d-%H%M%S"))
+            with open(_mpath, "w") as _mf:
+                _json.dump(_snap, _mf, ensure_ascii=False, indent=2)
+            print("[snapshot] 配置快照已写入 %s" % os.path.basename(_mpath), flush=True)
+    except Exception as _e:
+        print("[snapshot] 配置快照写入失败（不影响训练）: %r" % (_e,), flush=True)
+    _resume_wall_t0 = time()  # HY_RESUME_V2: 本轮墙钟起点（收尾累计 total_wall_time）
     if SIMPLE_TEST:
         use_cuda_device = False
     else:
@@ -1740,13 +2271,43 @@ def test(on_server=False, replay_path=None):
     model_learner = player.agent.agent_nn.model
     model_learner.share_memory()
 
+    # HY_RESUME_V2: 续训档位与基线（必须在 optimizer / v_steps 之前定义）
+    import json as _json  # HY_RESUME_V2: 父进程 meta 读写
+    _resume_mode = os.environ.get("MAS_RESUME_MODE", "none")
+    _resume_meta_path = os.environ.get("MAS_RESUME_META", "")
+    _resume_ok = False
+
+    # HY27: Adam beta1 开关——对齐官方/DI-Star(beta1=0, 去动量, 减 Hogwild 放大)。
+    # 依据 DISTAR_RL_ANALYSIS.md §二②。默认 0.9 与历史完全一致；=0 对齐官方。
+    _beta1 = float(os.environ.get("MAS_RL_BETA1") or str(THP.beta1))
+    # [ADAM整流] 10:35用户授权自主实验: beta2可调(默认0.999保持历史)
+    # 设0.9让二阶矩v快速跟上当前梯度,减少 Adam m/√v 的单向整流效应
+    _beta2 = float(os.environ.get("MAS_RL_BETA2") or str(THP.beta2))
+    print("[opt] Adam lr=%.2e beta1=%.4f beta2=%.4f eps=%.2e weight_decay=%.1e"
+          " | seq=%d batch=%d (Seq_Scale=%d Batch_Scale=%d)"
+          " | trust_R=%s every=%s"
+          % (LR, _beta1, _beta2, THP.epsilon, WEIGHT_DECAY,
+             int(AHP.sequence_length), int(AHP.learner_batch_size),
+             int(getattr(P, "Seq_Scale", 0)), int(getattr(P, "Batch_Scale", 0)),
+             os.environ.get("MAS_TRUST_R", "0(off)"),
+             os.environ.get("MAS_TRUST_EVERY", "-")), flush=True)
     if 0:
-        optimizer = SA.MorvanZhouSharedAdam(model_learner.parameters(), lr=LR, betas=(THP.beta1, THP.beta2), 
+        optimizer = SA.MorvanZhouSharedAdam(model_learner.parameters(), lr=LR, betas=(_beta1, _beta2), 
                                             eps=THP.epsilon, weight_decay=WEIGHT_DECAY)
     else:
-        optimizer = SA.IkostrikovSharedAdam(model_learner.parameters(), lr=LR, betas=(THP.beta1, THP.beta2), 
+        optimizer = SA.IkostrikovSharedAdam(model_learner.parameters(), lr=LR, betas=(_beta1, _beta2), 
                                             eps=THP.epsilon, weight_decay=WEIGHT_DECAY)
         optimizer.share_memory()
+        # HY_RESUME_V2: 档2 恢复 optimizer state（单独 .opt.pth，不污染主 checkpoint）
+        if _resume_mode == "full":
+            _opt_path = os.environ.get("MAS_RESUME_OPT", "")
+            if _opt_path and os.path.exists(_opt_path):
+                try:
+                    _osd = torch.load(_opt_path, map_location="cpu")
+                    optimizer.load_state_dict(_osd)
+                    print("[resume] optimizer state 已恢复: %s" % _opt_path, flush=True)
+                except Exception as _e:
+                    print("[resume] optimizer 恢复失败（用全新）: %r" % (_e,), flush=True)
 
     synchronizer = mp.Lock()
     processes = []
@@ -1755,12 +2316,27 @@ def test(on_server=False, replay_path=None):
     q_points = mp.Queue(maxsize=TRAIN_ITERS * 24)
     v_steps = mp.Value('d', 0.0)
 
+    # HY_RESUME_V2: 档1.5/档2 从 meta 恢复累计计数（_resume_mode 已在 optimizer 前定义）
+    if _resume_mode in ("metered", "full") and _resume_meta_path:
+        try:
+            with io.open(_resume_meta_path, "r", encoding="utf-8") as _mf:
+                _rm = _json.load(_mf)
+            v_steps.value = float(_rm.get("total_steps", 0.))
+            _resume_ok = True
+            print("[resume] 计量恢复: total_steps=%.0f from %s"
+                  % (v_steps.value, _resume_meta_path), flush=True)
+        except Exception as _e:
+            print("[resume] meta 读取失败，回落 v_steps=0: %r" % (_e,), flush=True)
+    elif _resume_mode not in ("none", "weights"):
+        print("[resume] 档 %s 但未给 meta，回落 v_steps=0" % _resume_mode, flush=True)
+
     # ---- 第 65 轮（Kimi-05 P0）：原子权重发布 + policy_version ----
     # pub_lock: Learner 的 optimizer.step() 与 server 的"拷快照"互斥，
     #           保证快照只会落在某次更新的前/后，不会跨张量半新半旧。
     # policy_version: 每次更新 +1，单调递增，供 server/轨迹追溯"这一步用的是哪版策略"。
     pub_lock = mp.Lock()
     policy_version = mp.Value('i', 0)
+    sum_update_norm = mp.Value('d', 0.0)  # [pv tracking] 所有learner累计的update_norm
 
     # ---- 第 73 轮（Kimi-05）：全局唯一不可变快照 ----
     # 原实现是"每个 Worker 各拷一份 state_dict"，问题：15 份拷贝、版本不可比、
@@ -1883,7 +2459,8 @@ def test(on_server=False, replay_path=None):
     # HY_PS_FIRST_FIX: 先起 PS 再起 workers——实测卡在最后一个进程(PS)的 fork
     _spawn_state["stage"] = "PS"
     ps = mp.Process(target=Parameter_Server, args=(synchronizer, q_winloss, q_points, v_steps,
-                                                   use_cuda_device, model_learner, log_path, model_save_path))
+                                                   use_cuda_device, model_learner, log_path, model_save_path),
+                    kwargs=dict(sum_update_norm=sum_update_norm))
     ps.start()
     processes.append(ps)
 
@@ -1894,7 +2471,7 @@ def test(on_server=False, replay_path=None):
         p = mp.Process(target=Worker, args=(synchronizer, rank, optimizer, q_winloss, q_points, v_steps,
                                             use_cuda_device, model_learner, device_learner, log_path,
                                             None, None, batch_srv),
-                       kwargs=dict(pub_lock=pub_lock, pv=policy_version))
+                       kwargs=dict(pub_lock=pub_lock, pv=policy_version, sum_update_norm=sum_update_norm))
         p.start()
         processes.append(p)
         worker_procs.append(p)
@@ -2039,3 +2616,32 @@ def test(on_server=False, replay_path=None):
         pass
     for p in processes:
         p.join()
+
+    # HY_RESUME_V2: 训练结束后写"收尾状态"到固定路径。
+    # 为什么必须写：短轮次（如诱捕 50min）可能凑不满 static_num 局，PS 的
+    # _save_with_meta 根本没被调用 → meta 不更新 → 续训计数断掉。
+    # 固定路径（RESUME_META_FIXED）与 checkpoint 名解耦，不存在覆盖错配。
+    try:
+        _fixed_meta = os.environ.get("MAS_RESUME_META_OUT", "")
+        if _resume_mode in ("metered", "full") and _fixed_meta:
+            _final = {}
+            if os.path.exists(_fixed_meta):
+                try:
+                    with io.open(_fixed_meta, "r", encoding="utf-8") as _mf:
+                        _final = _json.load(_mf)
+                except Exception:
+                    pass
+            # HY26 fix: 同 PS 段——v_steps 已是全局累计，禁止再加 BASE(否则翻倍)。
+            _final["total_steps"] = float(v_steps.value)
+            _final["total_wall_time_sec"] = float(os.environ.get("MAS_RESUME_BASE_WALL", "0") or 0) + (time() - _resume_wall_t0)
+            _final["rounds_completed"] = int(os.environ.get("MAS_RESUME_ROUND", "1") or 1)
+            _final["timestamp"] = time()
+            with io.open(_fixed_meta, "w", encoding="utf-8") as _mf:
+                _json.dump(_final, _mf, ensure_ascii=False, indent=2)
+            print("[resume] 收尾 meta 已写: total_steps=%.0f -> %s"
+                  % (_final["total_steps"], _fixed_meta), flush=True)
+        if _resume_mode == "full" and os.environ.get("MAS_RESUME_OPT_OUT"):
+            torch.save(optimizer.state_dict(), os.environ["MAS_RESUME_OPT_OUT"])
+            print("[resume] 收尾 optimizer state 已写: %s" % os.environ["MAS_RESUME_OPT_OUT"], flush=True)
+    except Exception as _e:
+        print("[resume] 收尾状态写入失败: %r" % (_e,), flush=True)

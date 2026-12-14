@@ -23,12 +23,15 @@
 #   3) 墙钟要单独记（训练自己只报 actor 的活跃时间，不含启动和收尾）。
 set -u
 
+# [guard][DS二次] loss profile 必须显式设置，不设则 fail-fast（5秒内报错）
+: "${MAS_RL_LOSS_PROFILE:?必须显式设置 MAS_RL_LOSS_PROFILE=minimal 或 official（产物可自证用）}"
+
 TAG=${1:?tag}
 SECS=${2:?seconds}
 BATCH=${3:?batch 0/1}
 PAR=${4:?parallel}
 ACT=${5:?actor_nums}
-ONSRV=${6:-0}
+ON_SERVER=${6:-0}
 
 ROOT=$HOME/mini-AlphaStar
 OUT=$ROOT/log/soak_$TAG
@@ -45,7 +48,7 @@ ulimit -n 65536
 # nproc=128 时 BLAS 默认每个进程开 128 线程，50 个进程抢 128 核 -> preprocess 200 ms
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
 
-export MAS_ON_SERVER=$ONSRV
+export MAS_ON_SERVER=$ON_SERVER
 export MAS_BATCH_ACTING=$BATCH
 export MAS_PARALLEL=$PAR
 export MAS_ACTOR_NUMS=$ACT
@@ -73,6 +76,16 @@ export MAS_NOTIFY=${MAS_NOTIFY:-sem}
 #   #47 修的就是"不设 MAS_RL_INIT_MODEL 时静默加载字典序最大的 checkpoint"
 #   （可能是个坏 epoch），所以这里不给默认值，直接报错退出，避免又一次静默。
 export MAS_RL_INIT_MODEL=${MAS_RL_INIT_MODEL:?必须显式指定 SL 初始化权重，例如 MAS_RL_INIT_MODEL=model/BEST_SL_v82_soup_prior3.pth（不设会静默加载字典序最大的 checkpoint）}
+# HY_RESUME_SOAK: 三档续训变量透传（不设则空，训练侧回落 none）
+export MAS_RESUME_MODE=${MAS_RESUME_MODE:-none}
+export MAS_RESUME_META=${MAS_RESUME_META:-}
+export MAS_RESUME_META_OUT=${MAS_RESUME_META_OUT:-}
+export MAS_RESUME_OPT=${MAS_RESUME_OPT:-}
+export MAS_RESUME_OPT_OUT=${MAS_RESUME_OPT_OUT:-}
+export MAS_RESUME_BASE_STEPS=${MAS_RESUME_BASE_STEPS:-0}
+export MAS_RESUME_BASE_WALL=${MAS_RESUME_BASE_WALL:-0}
+export MAS_RESUME_BASE_UPDATES=${MAS_RESUME_BASE_UPDATES:-0}
+export MAS_RESUME_ROUND=${MAS_RESUME_ROUND:-1}
 export MAS_STATIC_NUM=${MAS_STATIC_NUM:-4}
 export MAS_HEARTBEAT_SEC=${MAS_HEARTBEAT_SEC:-60}
 export MAS_HB_FILE=${MAS_HB_FILE:-$OUT/heartbeat.txt}
@@ -83,7 +96,7 @@ export MAS_ACTOR_TRACE=${MAS_ACTOR_TRACE:-$OUT/trace.txt}
 export CUDA_VISIBLE_DEVICES=0,1,2,3
 export MAS_GPU_LIST=1,2,3
 
-echo "=== soak tag=$TAG secs=$SECS batch=$BATCH par=$PAR act=$ACT on_server=$ONSRV kl_mode=$MAS_KL_MODE notify=$MAS_NOTIFY ==="
+echo "=== soak tag=$TAG secs=$SECS batch=$BATCH par=$PAR act=$ACT on_server=$ON_SERVER kl_mode=$MAS_KL_MODE notify=$MAS_NOTIFY ==="
 echo "=== init=$MAS_RL_INIT_MODEL static_num=$MAS_STATIC_NUM hb=${MAS_HEARTBEAT_SEC}s ==="
 echo "=== hb_file=$MAS_HB_FILE fault_file=$MAS_FAULT_FILE trace=$MAS_ACTOR_TRACE ==="
 echo "=== start $(date '+%F %T') ==="

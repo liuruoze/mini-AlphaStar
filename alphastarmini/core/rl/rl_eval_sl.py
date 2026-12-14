@@ -81,10 +81,10 @@ if SIMPLE_TEST:
     import os as _os
     MAX_EPISODES = int(_os.environ.get("EVAL_EPISODES", "1"))
     # 第 84 轮（DS，#76）：评测时长可配。
-    # 依据（#65）：60 局演示的时长是 5766–17952 loops、中位 6754，而这里固定跑 21000 loops，
-    # 比任何一局演示都长。要把"模型慢"与"模型不会收尾"分开，必须能在演示长度上单独测一次。
-    # 默认 21000 保持历史可比；对照用 EVAL_MAX_LOOPS=6800。
-    GAME_STEPS_PER_EPISODE = int(_os.environ.get("EVAL_MAX_LOOPS", "21000"))
+    # 12-04 统一：默认 18000，与训练 GAME_STEPS_PER_EPISODE=18000 一致。
+    # （旧默认 21000，比训练多 3000 帧=133.9 游戏秒；22.4 帧/秒）
+    # 60 局演示时长 5766–17952 loops、中位 6754；需要更长/更短用 EVAL_MAX_LOOPS 覆盖。
+    GAME_STEPS_PER_EPISODE = int(_os.environ.get("EVAL_MAX_LOOPS", "18000"))
     SAVE_STATISTIC = True
     SAVE_REPLAY = True
     REPLAY_DIR = "./revised_simple64_replays/"
@@ -254,7 +254,12 @@ class ActorEval:
                         # #66：策略随机流也按 (分片种子, 局号) 复合，旧版只按局号
                         # → 所有分片的第 i 局共用同一条随机流。
                         if SEED_PER_EPISODE:
-                            _policy_seed = RANDOM_SEED * 1000 + total_episodes
+                            # [FIX 12-04] 策略种子由全局种子(_env_seed)唯一决定，
+                            # 不再用 RANDOM_SEED(分片起始)*1000 + 片内局号。
+                            # 旧写法下同一个 sc2_seed 在不同分片配置里对应不同
+                            # policy_seed → 跨分片评测无法配对比较（实测20局中10局不一致）。
+                            # 新写法：只要 sc2_seed 相同，policy_seed 就相同。
+                            _policy_seed = _env_seed * 1000
                             torch.manual_seed(_policy_seed)
                             np.random.seed(_policy_seed)
                         else:
@@ -1090,6 +1095,35 @@ class ActorEval:
                                             if not _ids:
                                                 print("[HYBRID] ⚠️ 偏置集合为空：%s:%s"
                                                       % (_cmd.kind, _cmd.target), flush=True)
+                                            # [s4collect] 采集doctrine状态-动作对（默认关闭）
+                                            _s4p = os.environ.get("MAS_S4_COLLECT", "").strip()  # [s4collect]
+                                            if _s4p and _ids:  # [s4collect]
+                                                try:
+                                                    from alphastarmini.core.sl.feature import Feature as _SF  # [s4collect]
+                                                    from alphastarmini.core.sl.label import Label as _LB  # [s4collect]
+                                                    from alphastarmini.core.rl.action import ArgsAction as _AA  # [s4collect]
+                                                    _feat1 = _SF.state2feature(state).detach().cpu()  # [s4collect]
+                                                    _aid = min(int(x) for x in _ids)  # [s4collect]
+                                                    # 用player_logits的argmax构造one-hot label, action_type换成doctrine id
+                                                    import torch as _T  # [s4collect]
+                                                    import torch.nn.functional as _F  # [s4collect]
+                                                    _act = _AA(  # [s4collect]
+                                                        action_type=_F.one_hot(_T.tensor([_aid]), 564).float(),  # [s4collect]
+                                                        delay=_F.one_hot(player_logits.delay.argmax().reshape(1), 128).float(),  # [s4collect]
+                                                        queue=_F.one_hot(player_logits.queue.argmax().reshape(1), 2).float(),  # [s4collect]
+                                                        units=_F.one_hot(player_logits.units.argmax().reshape(1), 1536).float(),  # [s4collect]
+                                                        target_unit=_F.one_hot(player_logits.target_unit.argmax().reshape(1), 128).float(),  # [s4collect]
+                                                        target_location=_F.one_hot(player_logits.target_location.argmax().reshape(1), 4096).float(),  # [s4collect]
+                                                    )  # [s4collect]
+                                                    _act_t = _AA(**{k: (v.detach().cpu() if hasattr(v, "detach") else v) for k, v in zip(_AA.__slots__, [_act.action_type, _act.delay, _act.queue, _act.units, _act.target_unit, _act.target_location])})  # [s4collect]
+                                                    _lab = _T.tensor(_LB.action2label_numpy(_act_t), dtype=_T.float32)  # [s4collect]
+                                                    if not hasattr(self, "_s4buf"):  # [s4collect]
+                                                        self._s4buf = []  # [s4collect]
+                                                    self._s4buf.append((_feat1, _lab))  # [s4collect]
+                                                except Exception as _e:  # [s4collect]
+                                                    if not getattr(self, "_s4err_shown", False):  # [s4collect]
+                                                        self._s4err_shown = True  # [s4collect]
+                                                        print("[S4] collect err: %r" % (_e,), flush=True)  # [s4collect]
                                             _hb["mod"].set_macro_mask(None)
                                             _hb["mod"].set_macro_bias(_ids, float(_bw))
                                             _bias_n = len(_ids)
@@ -1174,6 +1208,18 @@ class ActorEval:
                                     used_points_list.append(used_points)
                                     killed_points_list.append(killed_points)
                                     steps_list.append(game_loop)
+
+                                    if os.environ.get("MAS_S4_COLLECT", "").strip() and getattr(self, "_s4buf", None):  # [s4collect]
+                                        try:  # [s4collect]
+                                            import torch as _T  # [s4collect]
+                                            _fs = _T.cat([x[0] for x in self._s4buf], dim=0)  # [s4collect]
+                                            _ls = _T.cat([x[1] for x in self._s4buf], dim=0)  # [s4collect]
+                                            _out = os.environ["MAS_S4_COLLECT"] + ".ep%d.pt" % total_episodes  # [s4collect]
+                                            _T.save((_fs, _ls), _out)  # [s4collect]
+                                            print("[S4] saved %d samples to %s" % (_fs.shape[0], _out), flush=True)  # [s4collect]
+                                        except Exception as _e:  # [s4collect]
+                                            print("[S4] save failed: %r" % (_e,), flush=True)  # [s4collect]
+                                        self._s4buf = []  # [s4collect]
 
                                     with open(OUTPUT_FILE, 'a') as file:
                                         end_episode_time = time()  # in seconds.
@@ -1343,6 +1389,17 @@ class ActorEval:
         finally:
             # 第 76 轮（GLM，#21）：这两行原来在 `if debug` 里 —— 评测模式下不打印，
             # 编排器就汇总不到 results（第一版验证局就是在这里扑空的）。
+            if os.environ.get("MAS_S4_COLLECT", "").strip() and getattr(self, "_s4buf", None):  # [s4collect]
+                try:  # [s4collect]
+                    import torch as _T  # [s4collect]
+                    _fs = _T.cat([x[0] for x in self._s4buf], dim=0)  # [s4collect]
+                    _ls = _T.cat([x[1] for x in self._s4buf], dim=0)  # [s4collect]
+                    _out = os.environ["MAS_S4_COLLECT"] + ".final.pt"  # [s4collect]
+                    _T.save((_fs, _ls), _out)  # [s4collect]
+                    print("[S4] final saved %d samples to %s" % (_fs.shape[0], _out), flush=True)  # [s4collect]
+                except Exception as _e:  # [s4collect]
+                    print("[S4] final save failed: %r" % (_e,), flush=True)  # [s4collect]
+                self._s4buf = []  # [s4collect]
             print("results: ", results, flush=True)
             print("results_custom: ", results_custom, flush=True)   # #66
             win_rate = results[2] / (1e-9 + sum(results))
@@ -1377,12 +1434,11 @@ class ActorEval:
         print('player.name:', player.name)
         print('player.race:', player.race)
 
-        # ---- 第 84 轮（DS，#75）：对手种族必须可配 ----
-        # 实测（22:22，replay_info 逐局扫描）：60 局训练演示全部是
-        # **Protoss(P1, 胜) vs Zerg(P2)**，而这里写死 `Race.terran`。
-        # 也就是说：模型学的是"对虫族的开局与打法"，却被放在"对人类"里评测。
-        # 这是评测分布与训练分布不一致，属于测量口径问题，不是策略问题。
-        # 默认仍 terran（保持历史结果可比），用 EVAL_BOT_RACE=zerg 做对照。
+        # ---- 对手种族可配（12-04 更正：旧注释的 PvZ 是错的）----
+        # 11-05 修正 protobuf enum 映射后实测：60/60 + 30/30 局人类 replay 全部是
+        # **Protoss(P1, 胜) vs Terran(P2, 负)**，不是 PvZ。
+        # 训练对手也是 Race.terran（rl_vs_inner_bot_mp.py:1106）→ 与评测默认一致，无错配。
+        # 默认 terran；换对手用 EVAL_BOT_RACE / --bot-race zerg 显式指定。
         _RACE_MAP = {"terran": Race.terran, "zerg": Race.zerg,
                      "protoss": Race.protoss, "random": Race.random}
         _bot_race_name = _os.environ.get("EVAL_BOT_RACE", "terran").strip().lower()

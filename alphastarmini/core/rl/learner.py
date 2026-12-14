@@ -11,6 +11,8 @@ from time import time, sleep, strftime, localtime
 
 import gc
 import os
+_DIR_COS = os.environ.get("MAS_DIR_COS", "0") == "1"
+_DIST_PROBE = os.environ.get("MAS_DIST_PROBE", "0") == "1"  # [只读] 到SL初始权重的L2距离  # [只读探针] 相邻step更新方向余弦
 import traceback
 import threading
 import itertools
@@ -53,6 +55,18 @@ _KL_EVERY = int(os.environ.get("MAS_RL_KL_EVERY", "20"))
 # ---- 2026-11-16 技术债 D14：梯度裁剪开关（默认关闭，算法行为改变需 A/B）----
 _GRAD_CLIP = os.environ.get("MAS_RL_CLIP", "0") == "1"
 _GRAD_CLIP_NORM = float(os.environ.get("MAS_RL_CLIP_NORM", str(THP.clip)))
+# ---- [TRUST] 硬信任域：参数投影回以初始权重为球心、半径 R 的球 ----
+_TRUST_R = float(os.environ.get("MAS_TRUST_R", "0") or "0")
+_TRUST_EVERY = int(os.environ.get("MAS_TRUST_EVERY", "20") or "20")
+# ---- [RAND-DIR] 诊断用：保持每步位移大小不变，把方向随机化（验证线性 vs sqrt(n)）----
+_RAND_DIR = os.environ.get("MAS_RAND_DIR", "0") == "1"
+_GRAD_ACCUM = max(1, int(os.environ.get("MAS_GRAD_ACCUM", "1")))
+_STEP_PROBE = os.environ.get("MAS_STEP_PROBE", "0") == "1"
+_ACC_PROBE = os.environ.get("MAS_ACC_PROBE", "0") == "1"
+_GRAD_SPLIT = os.environ.get("MAS_GRAD_SPLIT", "0") == "1"
+_GS_N = [0]
+_ACC_STAT = {"s1": [], "sk": [], "en": []}
+_PROBE_ACC = {"N": 0, "L": 0.0, "sq": 0.0, "n": 0}
 
 # model path
 MODEL = "rl"
@@ -70,9 +84,10 @@ SAVE_PATH = os.environ.get("MAS_RL_SAVE_PATH", "").strip() or os.path.join(
 class Learner:
     """Learner worker that updates agent parameters based on trajectories."""
 
-    def __init__(self, player, rank, v_steps, cuda_device, optimizer, global_model, 
-                 max_time_for_training=60 * 3, lr=THP.learning_rate, 
-                 weight_decay=THP.weight_decay, baseline_weight=1,
+    def __init__(self, player, rank, v_steps, cuda_device, optimizer, global_model,
+                 sum_update_norm=None,
+                 max_time_for_training=60 * 3, lr=THP.learning_rate,
+                 weight_decay=THP.weight_decay, baseline_weight=float(os.environ.get("MAS_RL_BASELINE_W", "1")),
                  is_training=True, buffer_lock=None, writer=None,
                  use_opponent_state=True, no_replay_learn=False, 
                  num_epochs=THP.num_epochs, count_of_batches=1,
@@ -105,6 +120,23 @@ class Learner:
         self.grad_norm_max = 0.0
         self.update_norm_last = None
         self.update_norm_max = 0.0
+        # [DIR-COS] 相邻step更新向量余弦(只读探针,不改训练行为)
+        self._dir_prev = None
+        self._dir_cos_sum = 0.0
+        self._dir_cos_n = 0
+        self._dir_path_len = 0.0
+        self._dir_net = None          # [DIR-COS] 所有step更新向量的累加(double)
+        self._dir_cos_recent = []     # [DIR-COS] 最近200个余弦值(滚动窗口)
+        self._grad_prev = None        # [GRAD-COS] 上一步原始梯度向量
+        self._grad_cos_sum = 0.0
+        self._grad_cos_n = 0
+        self._dist_sl = None          # [DIST] 初始(SL)参数快照 CPU
+        self._dist_last = None
+        self.sum_update_norm = sum_update_norm
+        # [TRUST] 惰性快照 + 计数器
+        self._trust_sl = None
+        self._trust_clips = 0
+        self._trust_checks = 0  # [pv tracking] 共享累计量(窗口内Σupdate_norm)
         self.nan_grad_steps = 0
         self.nan_guard_skips = 0
         self.skip_update_count = 0
@@ -161,6 +193,12 @@ class Learner:
 
         self.num_epochs = num_epochs
         self.count_of_batches = count_of_batches
+        self.base_count_of_batches = count_of_batches
+        self.grad_accum = _GRAD_ACCUM
+        if self.grad_accum > 1:
+            # 梯度累积：一次更新吃掉 K 个 micro-batch，等效 batch = K * batch_size，
+            # 显存仍只占一个 micro-batch。
+            self.count_of_batches = count_of_batches * self.grad_accum
         self.buffer_size = buffer_size
         self.use_random_sample = use_random_sample
         self.only_update_baseline = only_update_baseline
@@ -185,9 +223,19 @@ class Learner:
         self.win_trajectories.append(trajectory)        
 
     def get_normal_trajectories(self):
-        batch_size = AHP.batch_size
+        batch_size = AHP.learner_batch_size
         sample_size = self.count_of_batches * batch_size
-        max_size = 1 * sample_size * self.buffer_size
+        # 2026-12-08（P4）：FIFO 容量按**未放大**的 count_of_batches 计算，
+        # 否则累积 K 倍会把队列容量也放大 K 倍，导致单条轨迹在队列里多滞留
+        # K 倍时长（off-policy 滞后变深），把"噪声降低"和"滞后加深"两个变量混在一起。
+        # 下限保证一次累积所需的 _need 条能放下。
+        # 2026-12-08 二次修正：首次按"不乘 K"的口径算，得到 max_size=8，
+        # 而累积后一次抽样就是 8 条 —— 队列容量恰好等于一次抽样量，于是每凑满
+        # 8 条就清空、抽到的永远是最近一整块连续切片（相邻负相关最严重），
+        # 且随机抽样在该池子里退化为"整体置换"，无法打破连续性。
+        # 改为按 K 后的 sample_size 计算（与原始公式一致），保留 buffer_size 个
+        # 抽样组的余量。
+        max_size = max(1 * sample_size * self.buffer_size, sample_size + 1)
 
         trajectories = []
 
@@ -207,19 +255,28 @@ class Learner:
         # assert len(trajectories) == sample_size
 
         # update self.trajectories
-        if len(self.trajectories) > 0 and len(self.trajectories) <= max_size:
-            # first-in first out
-            self.trajectories = self.trajectories[sample_size:]
-        elif len(self.trajectories) > max_size:
-            print(self.name, 'len(self.trajectories) larger than max_size, begin to drop!')
-            drop_size = len(self.trajectories) - max_size + sample_size
-            self.trajectories = self.trajectories[drop_size:]
-            print(self.name, 'len(self.trajectories)', len(self.trajectories))
+        # 2026-12-08 修复：随机抽样分支原先仍按"从队头砍 sample_size 条"删除，
+        # 而被抽中的是随机位置 —— 结果是"抽中的留在池里被反复回放、没抽中的
+        # 队头却被删掉"。改为按被抽中的索引删除（倒序避免错位）。
+        if self.use_random_sample:
+            for _i in sorted(sample_index, reverse=True):
+                del self.trajectories[_i]
+            if len(self.trajectories) > max_size:
+                self.trajectories = self.trajectories[-max_size:]
+        else:
+            if len(self.trajectories) > 0 and len(self.trajectories) <= max_size:
+                # first-in first out
+                self.trajectories = self.trajectories[sample_size:]
+            elif len(self.trajectories) > max_size:
+                print(self.name, 'len(self.trajectories) larger than max_size, begin to drop!')
+                drop_size = len(self.trajectories) - max_size + sample_size
+                self.trajectories = self.trajectories[drop_size:]
+                print(self.name, 'len(self.trajectories)', len(self.trajectories))
 
         return trajectories
 
     def get_mixed_trajectories(self):
-        batch_size = AHP.batch_size
+        batch_size = AHP.learner_batch_size
         sample_size = self.count_of_batches * batch_size
 
         split_ratio = [0.7, 0.2, 0.1]
@@ -276,7 +333,7 @@ class Learner:
             return 
 
         agent = self.player.agent
-        batch_size = AHP.batch_size
+        batch_size = AHP.learner_batch_size
 
         learner_name = self.name
 
@@ -284,6 +341,20 @@ class Learner:
 
         trajectories = self.get_normal_trajectories()
         print(learner_name, 'len(trajectories)', len(trajectories)) if debug else None
+        # [FLOW PROBE] learner采样后: 检查batch里每条段的reward是否含非零
+        if os.environ.get("MAS_FLOW_PROBE", "0") == "1" and self.rank == 0:
+            _nz_seg = 0; _total_nz = 0
+            for _seg in trajectories:
+                try:
+                    _rv = _seg.reward
+                    if hasattr(_rv, "numpy"): _rv = _rv.numpy()
+                    _c = sum(1 for x in _rv if float(x) != 0)
+                    if _c > 0: _nz_seg += 1
+                    _total_nz += _c
+                except Exception:
+                    pass
+            print("[FLOW-LEARN] sampled_seg=%d 含非零reward的段=%d 非零值总数=%d"
+                  % (len(trajectories), _nz_seg, _total_nz), flush=True)
 
         # FIX(第9轮 缺陷④): 这里原来被注释掉了。
         # 后果不是"少更新 BN 统计量"，而是 backward 直接失败：
@@ -294,6 +365,18 @@ class Learner:
         # ⚠️ 打开后 BN 会用 batch 统计量、dropout 也会生效，forward 数值与 eval 模式不同。
         #    如果之前有人用 eval 模式跑过基准，数字不能直接对比。
         agent.agent_nn.model.train()  # for BN and dropout
+
+        # HY26 / BN-freeze: 只冻结 location_head 的 BN running stats。
+        # 根因: location_head.film_net_mapskip 的 BN(affine=False) running_var
+        # 从 SL 健康值 ~991 跨轮漂到 ~2, 与胜率崩塌同步; 冻结后不再累积。
+        # spatial_encoder 的 BN 是 affine=True(有 γ/β 要学), 不能全局冻。
+        # 默认开启; MAS_RL_BN_FREEZE=0 可回退旧行为。
+        if os.environ.get("MAS_RL_BN_FREEZE", "1") == "1":
+            _lh = getattr(agent.agent_nn.model, "location_head", None)
+            if _lh is not None:
+                for _m in _lh.modules():
+                    if isinstance(_m, torch.nn.BatchNorm2d):
+                        _m.eval()
         print(learner_name, "begin rl update") if debug else None
 
         # objgraph.show_most_common_types(limit=10)
@@ -329,7 +412,10 @@ class Learner:
                     SA.show_grads(agent.agent_nn.model, self.global_model, debug)
 
                     print(learner_name, "begin synchronize") if debug else None
-                    agent.agent_nn.model.load_state_dict(self.global_model.state_dict())
+                    # 累积模式下只在每组第一个 micro-batch 同步权重；否则各
+                    # micro-batch 的梯度基于不同权重，累加就失去意义。
+                    if (batch_id % self.grad_accum) == 0:
+                        agent.agent_nn.model.load_state_dict(self.global_model.state_dict())
                     SA.show_datas(agent.agent_nn.model, self.global_model, debug)
 
                     loss, loss_dict = loss_function(agent, update_trajectories, self.use_opponent_state, 
@@ -346,12 +432,66 @@ class Learner:
                     # 修法：backward 前显式清 local；optimizer.zero_grad() 保留（清 global 的旧 grad，
                     # 让 ensure_shared_grads 的 "shared_param.grad is not None" 分支按预期工作）。
                     print(learner_name, "begin zero_grad") if debug else None
-                    self.optimizer.zero_grad()
-                    agent.agent_nn.model.zero_grad(set_to_none=True)
+                    if (batch_id % self.grad_accum) == 0:
+                        self.optimizer.zero_grad()
+                        agent.agent_nn.model.zero_grad(set_to_none=True)
                     SA.show_grads(agent.agent_nn.model, self.global_model, debug)
 
                     print(learner_name, "begin backward") if debug else None
-                    loss.backward()
+                    # 每个 micro-batch 的 loss 除以 K，使 K 次累加的梯度等于
+                    # "K*batch_size 一个大 batch" 的平均梯度。
+                    if self.grad_accum > 1:
+                        (loss / self.grad_accum).backward()
+                    else:
+                        loss.backward()
+                    # [ACC-RHO] 组内梯度一致性（精确能量口径）。
+                    # 旧口径 rho = ||sum g||^2 / (K*||g_1||^2) 用 4*s1 代替真实能量和，
+                    # 在重尾梯度下可越过柯西-施瓦茨上界（实测 4.11 > 4），方差极大。
+                    # 旧口径降级为参考值保留；新口径满足 rho_exact in [0, K]。
+                    if _ACC_PROBE and self.grad_accum > 1:
+                        # 按 **参数下标** 记录上一次的梯度，而不是 cat 成一个向量：
+                        # 稀疏动作头的 .grad 会在 None / 张量之间切换，靠
+                        # "过滤后 cat" 拼出的向量长度会变，做减法必崩（尺寸不匹配）。
+                        with torch.no_grad():
+                            if (batch_id % self.grad_accum) == 0:
+                                self._acc_energy = 0.0
+                                self._acc_prev = {}
+                                self._acc_s1 = None
+                            _prev = getattr(self, "_acc_prev", {})
+                            _energy = getattr(self, "_acc_energy", 0.0)
+                            _sk_now = 0.0
+                            for _idx, _q in enumerate(agent.agent_nn.model.parameters()):
+                                if _q.grad is None:
+                                    continue
+                                _cur = _q.grad.detach()
+                                _g = _cur if _idx not in _prev else (_cur - _prev[_idx])
+                                _energy += float((_g * _g).sum())
+                                _prev[_idx] = _cur.clone()
+                                _sk_now += float((_cur * _cur).sum())
+                            self._acc_prev = _prev
+                            self._acc_energy = _energy
+                            if (batch_id % self.grad_accum) == 0:
+                                self._acc_s1 = _sk_now
+                        if (batch_id + 1) % self.grad_accum == 0:
+                            _ACC_STAT["sk"].append(_sk_now)
+                            _ACC_STAT["en"].append(_energy)
+                            _ACC_STAT["s1"].append(getattr(self, "_acc_s1", 0.0) or 0.0)
+                            for _k in ("sk", "en", "s1"):
+                                _ACC_STAT[_k] = _ACC_STAT[_k][-400:]
+                            _n = len(_ACC_STAT["sk"])
+                            if _n <= 3 or _n % 25 == 0:
+                                _agg = sum(_ACC_STAT["sk"]) / max(1e-12, sum(_ACC_STAT["en"]))
+                                _mean_per = _agg
+                                _old = sum(_ACC_STAT["sk"]) / max(1e-12, 4.0 * sum(_ACC_STAT["s1"]))
+                                print("[ACC-RHO] groups=%d rho_exact=%.4f rho_old=%.4f "
+                                      "sk=%.3e energy=%.3e s1=%.3e qlen=%d"
+                                      % (_n, _agg, _old, _sk_now, _energy,
+                                         getattr(self, "_acc_s1", 0.0) or 0.0,
+                                         len(self.trajectories)), flush=True)
+                            self._acc_prev = {}
+                    # 本组还没凑满：跳过裁剪/拷贝/step，继续累积。
+                    if (batch_id + 1) % self.grad_accum != 0:
+                        continue
 
                     # ---- 2026-11-16 技术债 D14：可选全局范数梯度裁剪 ----
                     # THP.clip=0.5 一直定义但从未被使用（全模块 grep clip_grad 0 命中）。
@@ -377,6 +517,33 @@ class Learner:
                     # update_norm 必须用 **global_model** —— optimizer.step() 更新的是它，
                     # 本地模型只是算梯度的副本（A3C 结构）。第一版对本地参数做差，
                     # 结果恒为 0，等于量错了对象（GLM 踩坑，冒烟抓出来的）。
+                    # [GRAD-SPLIT] 按模块统计梯度能量：策略头 / 价值基线 / 主干。
+                    # 单次反向即可，不做双反向，避免改变计算图行为。
+                    if _GRAD_SPLIT:
+                        _GS_N[0] += 1
+                        if _GS_N[0] <= 3 or _GS_N[0] % 25 == 0:
+                            _acc = {"pol": 0.0, "val": 0.0, "trunk": 0.0, "other": 0.0}
+                            for _nm, _q in agent.agent_nn.model.named_parameters():
+                                if _q.grad is None:
+                                    continue
+                                _e = float((_q.grad.detach() ** 2).sum())
+                                _l = _nm.lower()
+                                if "baseline" in _l or "value" in _l:
+                                    _acc["val"] += _e
+                                elif ("head" in _l) and ("baseline" not in _l):
+                                    _acc["pol"] += _e
+                                elif any(k in _l for k in ("encoder", "core", "lstm", "trunk")):
+                                    _acc["trunk"] += _e
+                                else:
+                                    _acc["other"] += _e
+                            _tot = max(1e-12, sum(_acc.values()))
+                            print("[GRAD-SPLIT] n=%d pol=%.3e(%.1f%%) val=%.3e(%.1f%%) "
+                                  "trunk=%.3e(%.1f%%) other=%.3e(%.1f%%) val/pol=%.2f"
+                                  % (_GS_N[0], _acc["pol"], 100*_acc["pol"]/_tot,
+                                     _acc["val"], 100*_acc["val"]/_tot,
+                                     _acc["trunk"], 100*_acc["trunk"]/_tot,
+                                     _acc["other"], 100*_acc["other"]/_tot,
+                                     _acc["val"] / max(1e-12, _acc["pol"])), flush=True)
                     _ps = [q for q in agent.agent_nn.model.parameters() if q.grad is not None]
                     _gn = 0.0
                     for _q in _ps:
@@ -385,6 +552,24 @@ class Learner:
                     _gn = _gn ** 0.5
                     from alphastarmini.lib.utils import is_bad_norm as _is_bad_norm
                     _gn_bad = _is_bad_norm(_gn)
+                    # [GRAD-COS] 原始梯度方向余弦(backward后,step前),与参数更新余弦对比
+                    if _DIR_COS:
+                        try:
+                            _gd = [q.grad.detach().cpu().float().flatten() for q in _ps if q.grad is not None]
+                            _gv = torch.cat(_gd) if _gd else None
+                            if _gv is not None and self._grad_prev is not None and self._grad_prev.numel() == _gv.numel():
+                                _gden = float(_gv.norm(2) * self._grad_prev.norm(2))
+                                if _gden > 0:
+                                    self._grad_cos_sum += float(torch.dot(_gv, self._grad_prev)) / _gden
+                                    self._grad_cos_n += 1
+                            if _gv is not None:
+                                self._grad_prev = _gv.clone()
+                            if self._grad_cos_n > 0 and self._grad_cos_n % 20 == 0:
+                                print("[GRAD-COS] n=%d grad_cos_cum=%.4f (原始梯度,非参数更新)"
+                                      % (self._grad_cos_n, self._grad_cos_sum / self._grad_cos_n), flush=True)
+                        except Exception as _e:
+                            if self._grad_cos_n == 0:
+                                print("[GRAD-COS] err=%r" % (_e,), flush=True)
                     if _gn_bad:
                         self.nan_grad_steps += 1
                     self.grad_norm_last = _gn
@@ -411,6 +596,64 @@ class Learner:
                             pass
                         else:
                             self.optimizer.step()
+                            if _STEP_PROBE:
+                                try:
+                                    with torch.no_grad():
+                                        _d2 = 0.0
+                                        _nn = 0
+                                        for _q, _b in zip(_gps, _before):
+                                            _de = _q.detach() - _b
+                                            _d2 += float((_de * _de).sum())
+                                            _nn += _q.numel()
+                                        _delta = (_d2 / max(1, _nn)) ** 0.5
+                                        _PROBE_ACC["N"] += 1
+                                        _PROBE_ACC["L"] += _delta
+                                        _PROBE_ACC["sq"] += _d2
+                                        _PROBE_ACC["n"] = _nn
+                                        if _PROBE_ACC["N"] <= 6 or _PROBE_ACC["N"] % 25 == 0:
+                                            _D = (_PROBE_ACC["sq"] / max(1, _PROBE_ACC["n"])) ** 0.5
+                                            _eta = _PROBE_ACC["L"] / (_PROBE_ACC["N"] * 1e-06)
+                                            _R = (_PROBE_ACC["L"] / _D) if _D > 0 else float("inf")
+                                            print("[STEP-PROBE] N=%d L=%.3e D=%.3e eta=%.4f R=%.2f sqrtN=%.1f d=%.3e nparam=%d exp_avg=%.3e"
+                                                  % (_PROBE_ACC["N"], _PROBE_ACC["L"], _D, _eta, _R,
+                                                     _PROBE_ACC["N"] ** 0.5, _delta, _nn,
+                                                     sum(float(_st["exp_avg"].norm()) for _st in self.optimizer.state.values() if "exp_avg" in _st)), flush=True)
+                                except Exception as _pe:
+                                    print("[STEP-PROBE-ERR]", _pe, flush=True)
+                            # [RAND-DIR] 只做诊断：theta = theta_before + |delta| * (+-1)
+                            if _RAND_DIR:
+                                try:
+                                    with torch.no_grad():
+                                        for _q, _b in zip(_gps, _before):
+                                            _de = (_q.detach() - _b)
+                                            _sg = torch.sign(torch.randn_like(_de))
+                                            _sg[_sg == 0] = 1.0
+                                            _q.copy_(_b + _de.abs() * _sg)
+                                except Exception as _re:
+                                    print("[RAND-DIR] err=%r" % (_re,), flush=True)
+                            # [TRUST] 硬信任域投影: ||theta - theta_SL|| <= R
+                            if _TRUST_R > 0:
+                                try:
+                                    with torch.no_grad():
+                                        if self._trust_sl is None:
+                                            self._trust_sl = [q.detach().clone() for q in self.global_model.parameters()]
+                                        self._trust_checks += 1
+                                        if self._trust_checks % max(1, _TRUST_EVERY) == 0:
+                                            _tl = list(self.global_model.parameters())
+                                            _d2 = torch.zeros((), device=_tl[0].device)
+                                            for _p, _s in zip(_tl, self._trust_sl):
+                                                _d2 = _d2 + (_p - _s).pow(2).sum()
+                                            _d = float(_d2.sqrt())
+                                            if _d > _TRUST_R:
+                                                _kk = _TRUST_R / _d
+                                                for _p, _s in zip(_tl, self._trust_sl):
+                                                    _p.copy_(_s + (_p - _s) * _kk)
+                                                self._trust_clips += 1
+                                                if self._trust_clips % 50 == 1:
+                                                    print("[TRUST] clip#%d dist=%.3f R=%.2f" % (self._trust_clips, _d, _TRUST_R), flush=True)
+                                except Exception as _te:
+                                    if self._trust_clips == 0:
+                                        print("[TRUST] err=%r" % (_te,), flush=True)
                             if self.policy_version is not None:
                                 self.policy_version.value += 1
                                 if _PV_LOG:
@@ -428,12 +671,79 @@ class Learner:
                             _un += float((_q.detach() - _b).norm(2) ** 2)
                         _un = _un ** 0.5
                         self.update_norm_last = _un
+                        if self.sum_update_norm is not None:
+                            with self.sum_update_norm.get_lock():
+                                self.sum_update_norm.value += _un
                         if _un > self.update_norm_max:
                             self.update_norm_max = _un
-                    except Exception:
-                        pass
+                        # [DIR-COS] 用现成的 _gps/_before 差向量算相邻step余弦
+                        if _DIR_COS and _un > 0:
+                            _d = [(q.detach().cpu().float() - b.cpu().float()).flatten() for q, b in zip(_gps, _before)]
+                            _dv = torch.cat(_d)
+                            # [DIR-COS修复] 净位移=所有step更新向量的累加(double),不是最新一步
+                            if self._dir_net is None:
+                                self._dir_net = _dv.double().clone()
+                            else:
+                                self._dir_net += _dv.double()
+                            self._dir_path_len += float(_dv.norm(2))
+                            # [DIR-COS修复] numel检查: 参数集合变化会让探针静默停摆
+                            if self._dir_prev is not None and self._dir_prev.numel() == _dv.numel():
+                                _den = float(_dv.norm(2) * self._dir_prev.norm(2))
+                                if _den > 0:
+                                    _c = float(torch.dot(_dv, self._dir_prev)) / _den
+                                    self._dir_cos_sum += _c
+                                    self._dir_cos_n += 1
+                                    self._dir_cos_recent.append(_c)
+                                    if len(self._dir_cos_recent) > 200:
+                                        self._dir_cos_recent.pop(0)
+                            # [SUBSAMPLE] 必须在_dir_prev更新前算,否则cos=self=1
+                            if self._dir_prev is not None and self._dir_prev.numel() == _dv.numel() and _dv.numel() > 100:
+                                _nsub = max(1, _dv.numel() // 100)
+                                _idx = torch.randperm(_dv.numel())[:_nsub]
+                                _a, _b = _dv[_idx], self._dir_prev[_idx]
+                                _den_s = float(_a.norm(2) * _b.norm(2))
+                                _cos_sub = float(torch.dot(_a, _b)) / _den_s if _den_s > 0 else -1.0
+                                _sq = _dv * _dv
+                                _ktop = max(1, _dv.numel() // 100)
+                                _top = torch.topk(_sq, _ktop).values.sum()
+                                _top_ratio = float(_top) / float(_sq.sum()) if float(_sq.sum()) > 0 else -1.0
+                                print("[SUBSAMPLE] n=%d cos_1pct=%.4f top1pct_energy=%.4f"
+                                      % (self._dir_cos_n, _cos_sub, _top_ratio), flush=True)
+                            self._dir_prev = _dv.clone()
+                            # [DIR-COS修复] 打印cum/近200/净位移比+零假设基线1/sqrt(n)
+                            if self._dir_cos_n > 0 and self._dir_cos_n % 20 == 0:
+                                import math
+                                _ratio = float(self._dir_net.norm(2)) / self._dir_path_len if self._dir_path_len > 0 else -1.0
+                                _base = 1.0 / math.sqrt(self._dir_cos_n)
+                                _last200 = sum(self._dir_cos_recent) / len(self._dir_cos_recent)
+                                import os as _os
+                                _rho = float(_os.environ.get("MAS_RL_BETA1") or "0.9")
+                                _null_ar1 = ((1.0 + _rho) / (1.0 - _rho) / self._dir_cos_n) ** 0.5 if _rho < 1.0 else -1.0
+                                print("[DIR-COS] n=%d cos_cum=%.4f cos_last200=%.4f net/path=%.4f null_indep=%.4f null_ar1(rho=%.2f)=%.4f"
+                                      % (self._dir_cos_n, self._dir_cos_sum / self._dir_cos_n,
+                                         _last200, _ratio, _base, _rho, _null_ar1), flush=True)
+                            del _d, _dv
+                    except Exception as _e:
+                        if _DIR_COS and self._dir_cos_n == 0:
+                            print("[DIR-COS] err=%r" % (_e,), flush=True)
                     del _before, _gps
-                    self.update_count += 1
+                    # [DIST] 到SL初始权重的L2距离(只读,每100 step打印)
+                    if _DIST_PROBE:
+                        try:
+                            if self._dist_sl is None:
+                                self._dist_sl = [q.detach().cpu().clone() for q in self.global_model.parameters()]
+                            self.update_count += 1  # [DIST修复] 先自增,下次判断才是真步数
+                            if self.update_count % 100 == 0:
+                                _dsq = 0.0
+                                for _q, _s in zip(self.global_model.parameters(), self._dist_sl):
+                                    _dsq += float((_q.detach().cpu().float() - _s.float()).norm(2) ** 2)
+                                self._dist_last = _dsq ** 0.5
+                                print("[DIST] step=%d l2_to_init=%.6f" % (self.update_count, self._dist_last), flush=True)
+                        except Exception as _e:
+                            if self.update_count == 0:
+                                print("[DIST] err=%r" % (_e,), flush=True)
+                    else:
+                        self.update_count += 1  # [DIST修复] DIST关闭时也要自增,保持原行为
                     self.last_loss = float(loss_item) if loss_item is not None else None
                     # 记录各 head 的 KL 极值（loss_dict 的 key 就是字段名）
                     try:
@@ -459,9 +769,12 @@ class Learner:
                                 self.kl_last_action_type = _f
                     except Exception:
                         pass
-                    if _KL_LOG and self.update_count % _KL_EVERY == 0 and self.kl_last:
-                        print("[KL] step=%d %s" % (
-                            self.update_count,
+                    if _KL_LOG and self.kl_last:
+                        # [KL-LOG修复] 用独立计数器：原先依赖 update_count，而它只在 DIST 探针里自增
+                        self._kl_log_n = getattr(self, "_kl_log_n", 0) + 1
+                        if self._kl_log_n % max(1, _KL_EVERY) == 0:
+                            print("[KL] step=%d %s" % (
+                                self._kl_log_n,
                             " ".join("%s=%.4f[%.4f,%.4f]" % (
                                 _n, self.kl_last[_n], self.kl_min.get(_n, float("nan")),
                                 self.kl_max.get(_n, float("nan")))
@@ -489,16 +802,16 @@ class Learner:
 
                 del loss_item, loss_dict_items
 
-                agent.steps += AHP.batch_size * AHP.sequence_length
+                agent.steps += AHP.learner_batch_size * AHP.sequence_length
                 # ---- 2026-11-16 RL 技术债 D12：跨进程计数加原子保护 ----
                 # mp.Value('d').value += x 是 read-modify-write，15 个 Learner 并发会丢计数
                 # （Parameter_Server 收尾已自认"可能少计，只做量级校验"）。
                 # 用 Value 自带的锁包住 +=，不改变计数语义、不影响热路径以外的地方。
                 if getattr(self.v_steps, "get_lock", None) is not None:
                     with self.v_steps.get_lock():
-                        self.v_steps.value += AHP.batch_size * AHP.sequence_length
+                        self.v_steps.value += AHP.learner_batch_size * AHP.sequence_length
                 else:
-                    self.v_steps.value += AHP.batch_size * AHP.sequence_length
+                    self.v_steps.value += AHP.learner_batch_size * AHP.sequence_length
 
         # agent.agent_nn.model.eval()
         print(learner_name, "end rl update") if debug else None
@@ -552,8 +865,8 @@ class Learner:
                         #    直接 `shape '[8, 8, 564]' is invalid for input of size 18048` 崩掉。
                         _min_traj = max(
                             int(_min_traj_env) if _min_traj_env
-                            else self.buffer_size * self.count_of_batches * AHP.batch_size,
-                            self.count_of_batches * AHP.batch_size)
+                            else self.buffer_size * self.count_of_batches * AHP.learner_batch_size,
+                            self.count_of_batches * AHP.learner_batch_size)
                         if len(self.trajectories) >= _min_traj:
                             print("learner begin to update parameters") if debug else None
                             self.update_parameters()

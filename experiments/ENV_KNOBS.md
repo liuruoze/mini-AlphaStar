@@ -32,24 +32,38 @@
 | `CUDA_LAUNCH_BLOCKING` | CUDA_ | 12 | 12 | - |
 | `CUDA_VISIBLE_DEVICES` | CUDA_ | 24 | 24 | 0/1/3 |
 | `DISPLAY` | DISPLAY | 2 | 2 | :1024 |
-| `MAS_ACTOR_NUMS` | MAS_ | 1 | 1 | ACTOR_NUMS |
+| `MAS_ACTOR_NUMS` | MAS_ | 1 | 2 | 0/ACTOR_NUMS |
 | `MAS_ACTOR_TRACE` | MAS_ | 2 | 2 | $OUT/trace.txt |
 | `MAS_ACTOR_WAIT_SEC` | MAS_ | 1 | 1 | 180 |
 | `MAS_ACT_STATS` | MAS_ | 1 | 3 | - |
 | `MAS_ALLOW_EXPAND` | MAS_ | 2 | 2 | 0 |
+| `MAS_ALLOW_LEARNER_GPU` | MAS_ | 1 | 1 | 0 |
 | `MAS_ALLOW_MORE` | MAS_ | 1 | 1 | 0 |
 | `MAS_ARMY_THR` | MAS_ | 2 | 2 | 0/8 |
 | `MAS_ATK_DUMP` | MAS_ | 1 | 2 | - |
 | `MAS_ATTACK_AT` | MAS_ | 4 | 5 | 10 |
 | `MAS_ATTACK_EXIT` | MAS_ | 4 | 4 | 10 |
 | `MAS_ATTACK_TIME_TICK` | MAS_ | 1 | 1 | 0 |
-| `MAS_BATCH_ACTING` | MAS_ | 3 | 8 | 0 |
+| `MAS_BATCH_ACTING` | MAS_ | 3 | 9 | 0 |
 | `MAS_BATCH_SCALE` | MAS_ | 1 | 1 | 16 |
+| `MAS_LEARNER_BATCH` | MAS_ | 1 | 1 | 空=跟随 batch_size | learner 侧 batch，与 actor 解耦 |
+| `MAS_ALLOC_DBG` | MAS_ | 1 | 1 | 0 | 诊断：打印各 worker 进/出初始化时的 GPU0 分配 |
+| `MAS_STEP_PROBE` | MAS_ | 1 | 1 | 0 | 诊断：打印每步位移 L/D/η/R 与梯度拷贝跳过率 |
+| `MAS_GRAD_ACCUM` | MAS_ | 1 | 1 | 1 | 梯度累积步数 K；等效 batch = K*batch_size，显存不变 |
+| `MAS_ACC_PROBE` | MAS_ | 1 | 1 | 0 | 诊断：打印组内梯度一致性 rho 与各组累积范数 |
+| `MAS_IS_PROBE` | MAS_ | 1 | 1 | 0 | 诊断：打印重要性采样比 pi/mu 的 p50/p90/p99/max |
+| `MAS_GRAD_SPLIT` | MAS_ | 1 | 1 | 0 | 诊断：按模块统计策略/价值/主干梯度能量占比 |
+| `MAS_GRAD_ASSERT` | MAS_ | 1 | 1 | 1 | 诊断：梯度到达断言，共享侧收不到梯度即报错 |
+| `MAS_GRAD_ASSERT_EVERY` | MAS_ | 1 | 1 | 50 | 断言全量核对周期（步） |
+| `MAS_GRAD_ASSERT_FAULT` | MAS_ | 1 | 1 | 0 | 自检：人为清零共享梯度以验证断言会触发 |
 | `MAS_BATCH_WAIT_MS` | MAS_ | 1 | 1 | 0 |
+| `MAS_BO_INCLUDE_WORKERS` | MAS_ | 1 | 1 | 0 |
+| `MAS_BO_TAG_DEDUP` | MAS_ | 1 | 1 | 0 |
 | `MAS_BS_STALL_EXIT` | MAS_ | 1 | 1 | 1 |
 | `MAS_BS_STALL_SEC` | MAS_ | 1 | 1 | 300 |
 | `MAS_BS_STALL_WATCH` | MAS_ | 1 | 1 | 1 |
 | `MAS_BUILD_COOLDOWN` | MAS_ | 2 | 2 | 16 |
+| `MAS_CE_DOCTRINE_COST` | MAS_ | 1 | 1 | 0 |
 | `MAS_DAGGER` | MAS_ | 5 | 7 | 0/1 |
 | `MAS_DATA_DIR` | MAS_ | 2 | 2 | ./data/replay_data_v3_90_nonop/ |
 | `MAS_DATA_FROM` | MAS_ | 2 | 4 | - |
@@ -59,16 +73,20 @@
 | `MAS_DEBUG_FUNCALL_OBS` | MAS_ | 3 | 3 | - |
 | `MAS_DEFEND_HOLD` | MAS_ | 4 | 4 | 100 |
 | `MAS_DEFEND_R` | MAS_ | 1 | 1 | 0 |
+| `MAS_DISTILL_DOCTRINE` | MAS_ | 1 | 1 | 0 |
+| `MAS_DISTILL_W` | MAS_ | 1 | 2 | 3.0 |
 | `MAS_DRY_RUN` | MAS_ | 1 | 1 | 0 |
 | `MAS_DUMP_ACT` | MAS_ | 1 | 1 | - |
 | `MAS_DUMP_FREEZE` | MAS_ | 1 | 1 | 0 |
 | `MAS_DUMP_STATE` | MAS_ | 1 | 1 | - |
 | `MAS_DUMP_TRAJ` | MAS_ | 1 | 1 | - |
+| `MAS_EMA_HYST` | MAS_ | 1 | 1 | 0.02 |
 | `MAS_ENTITY_ORDER` | MAS_ | 3 | 3 | - |
 | `MAS_EVAL_DETERMINISTIC` | MAS_ | 1 | 1 | 1 |
 | `MAS_EVAL_LOGIT_NOISE` | MAS_ | 1 | 1 | 0.0 |
 | `MAS_EVAL_NOISE_SEED` | MAS_ | 1 | 1 | 20261107 |
 | `MAS_EVAL_TEMP` | MAS_ | 1 | 1 | 1.0 |
+| `MAS_EV_DIAG` | MAS_ | 1 | 1 | 0 |
 | `MAS_FAULT_BS_STALL` | MAS_ | 1 | 1 | - |
 | `MAS_FAULT_FILE` | MAS_ | 2 | 2 | $OUT/fault.txt |
 | `MAS_FAULT_TB_DEAD` | MAS_ | 1 | 1 | - |
@@ -79,7 +97,8 @@
 | `MAS_GATEWAY_TARGET` | MAS_ | 1 | 2 | 4 |
 | `MAS_GATE_EP2` | MAS_ | 2 | 2 | 0.40 |
 | `MAS_GATE_EP4` | MAS_ | 2 | 2 | 0.55 |
-| `MAS_GPU_LIST` | MAS_ | 2 | 3 | - |
+| `MAS_GIT_HEAD` | MAS_ | 1 | 1 | - |
+| `MAS_GPU_LIST` | MAS_ | 2 | 4 | - |
 | `MAS_GRAD_AUDIT` | MAS_ | 1 | 1 | 0 |
 | `MAS_GREEDY` | MAS_ | 1 | 1 | 0 |
 | `MAS_HB_FILE` | MAS_ | 2 | 2 | $OUT/heartbeat.txt |
@@ -90,6 +109,7 @@
 | `MAS_HYBRID_MODE` | MAS_ | 1 | 2 | rule |
 | `MAS_HYBRID_SLEEP` | MAS_ | 1 | 1 | - |
 | `MAS_JOIN_DELAY` | MAS_ | 2 | 2 | 0.5 |
+| `MAS_KL_DOCTRINE_COST` | MAS_ | 1 | 1 | 0 |
 | `MAS_KL_MODE` | MAS_ | 4 | 4 | legacy/renorm |
 | `MAS_LABEL_RULE` | MAS_ | 1 | 1 | fallback |
 | `MAS_LEARNER_NOOP` | MAS_ | 1 | 1 | 0 |
@@ -107,38 +127,99 @@
 | `MAS_MAX_TIME` | MAS_ | 1 | 1 | MAX_TIME_FOR_TRAINING |
 | `MAS_MIN_SEL` | MAS_ | 1 | 1 | 1 |
 | `MAS_MULTI_ACTION` | MAS_ | 2 | 2 | index0 |
-| `MAS_NOTIFY` | MAS_ | 5 | 5 | event/sem |
+| `MAS_NOTIFY` | MAS_ | 6 | 6 | event/sem |
 | `MAS_ON_SERVER` | MAS_ | 5 | 5 | 0 |
 | `MAS_ORACLE_SEL` | MAS_ | 1 | 1 | - |
-| `MAS_PARALLEL` | MAS_ | 1 | 1 | PARALLEL |
+| `MAS_PARALLEL` | MAS_ | 1 | 2 | 0/PARALLEL |
 | `MAS_PF_SKIP` | MAS_ | 1 | 1 | 0 |
 | `MAS_PICK_TIMEOUT` | MAS_ | 1 | 1 | 1800 |
 | `MAS_POLL_S` | MAS_ | 1 | 1 | 0.0005 |
 | `MAS_PROBE_TARGET` | MAS_ | 1 | 2 | 18 |
 | `MAS_PRUNE_CAP` | MAS_ | 1 | 1 | 128 |
+| `MAS_PSEUDO_BATTLE` | MAS_ | 2 | 2 | 0 |
+| `MAS_PSEUDO_BATTLE_NORM` | MAS_ | 2 | 2 | 1000 |
+| `MAS_PSEUDO_BATTLE_OPPONENT` | MAS_ | 2 | 2 | 0 |
+| `MAS_PSEUDO_BO_V2` | MAS_ | 2 | 2 | 0 |
+| `MAS_PSEUDO_BUILTUNIT_V2` | MAS_ | 2 | 2 | 0 |
+| `MAS_PSEUDO_Z_REPLAY` | MAS_ | 2 | 2 | 0 |
 | `MAS_PV_LOG` | MAS_ | 2 | 2 | - |
 | `MAS_QUEUE_TIMEOUT` | MAS_ | 1 | 1 | 60 * 60 |
 | `MAS_REPLAY_OBSERVER` | MAS_ | 4 | 4 | 0 |
 | `MAS_REPLAY_PATH` | MAS_ | 2 | 4 | - |
+| `MAS_RESUME_BASE_STEPS` | MAS_ | 2 | 2 | 0 |
+| `MAS_RESUME_BASE_UPDATES` | MAS_ | 2 | 2 | 0 |
+| `MAS_RESUME_BASE_WALL` | MAS_ | 2 | 3 | 0 |
+| `MAS_RESUME_META` | MAS_ | 2 | 3 | - |
+| `MAS_RESUME_META_OUT` | MAS_ | 2 | 3 | - |
+| `MAS_RESUME_MODE` | MAS_ | 2 | 3 | none |
+| `MAS_RESUME_OPT` | MAS_ | 2 | 2 | - |
+| `MAS_RESUME_OPT_OUT` | MAS_ | 2 | 4 | - |
+| `MAS_RESUME_ROUND` | MAS_ | 2 | 3 | 1 |
 | `MAS_RETURN_LOGITS` | MAS_ | 1 | 1 | 0 |
+| `MAS_RL_BETA1` | MAS_ | 1 | 1 | str(THP.beta1 |
+| `MAS_RL_BETA2` | MAS_ | 1 | 1 | 0.999 |
+| `MAS_RL_BN_FREEZE` | MAS_ | 1 | 1 | 1 |
 | `MAS_RL_BUFFER_SIZE` | MAS_ | 1 | 1 | 10 |
 | `MAS_RL_CLIP` | MAS_ | 2 | 2 | 0 |
 | `MAS_RL_CLIP_NORM` | MAS_ | 2 | 2 | str(THP.clip |
+| `MAS_RL_COSTS_W` | MAS_ | 1 | 1 | - |
 | `MAS_RL_DEBUG` | MAS_ | 1 | 1 | 0 |
-| `MAS_RL_DIFFICULTY` | MAS_ | 1 | 1 | 1 |
-| `MAS_RL_INIT_MODEL` | MAS_ | 5 | 5 | (unset/model/BEST_SL_v82_soup_prior3.pth |
+| `MAS_RL_DIFFICULTY` | MAS_ | 1 | 2 | 3/None |
+| `MAS_RL_INIT_MODEL` | MAS_ | 6 | 6 | (unset/model/BEST_SL_v82_soup_prior3.pth |
 | `MAS_RL_KL_EVERY` | MAS_ | 2 | 2 | 20 |
 | `MAS_RL_KL_LOG` | MAS_ | 2 | 2 | - |
+| `MAS_RL_LOSS_PROFILE` | MAS_ | 8 | 8 | - |
 | `MAS_RL_LR` | MAS_ | 1 | 1 | 1e-6 |
 | `MAS_RL_MIN_TRAJ` | MAS_ | 2 | 2 | - |
 | `MAS_RL_NAN_GUARD` | MAS_ | 2 | 2 | 1 |
+| `MAS_RL_PSEUDO` | MAS_ | 1 | 1 | 0 |
 | `MAS_RL_SAVE_PATH` | MAS_ | 2 | 2 | - |
 | `MAS_RL_SEED` | MAS_ | 1 | 1 | 1 |
+| `MAS_RL_TDLAMBDA` | MAS_ | 1 | 1 | - |
+| `MAS_VALUE_TD_LAMBDA` | MAS_ | 1 | 1 | **1.0** | 新名：value 损失 TDλ（3d19d45 起默认 0.8→1.0）
+| `MAS_DENSE_REWARD` | MAS_ | 1 | 1 | 0 | 有符号战损差稠密奖励 0/1/2
+| `MAS_DENSE_W` | MAS_ | 1 | 1 | 1.0 | 稠密奖励权重
+| `MAS_DENSE_SCALE` | MAS_ | 1 | 1 | 3000 | 战损差归一化尺度
+| `MAS_REWARD_SPREAD` | MAS_ | 1 | 1 | 1 | 终局奖励均摊到 K 步（1=关）
+| `MAS_SPREAD_TRACE` | MAS_ | 1 | 1 | 0 | 广播调试打印
+| `MAS_SCORE_TRACE` | MAS_ | 1 | 1 | 0 | 每 200 步打印 score 字段
+| `MAS_RL_TEMPERATURE` | MAS_ | 1 | 1 | 0 | RL 采样温度（0=用默认 0.8）
+| `MAS_RL_USE_ENTROPY` | MAS_ | 1 | 1 | 0 | 覆盖 profile：加熵正则(权重1e-4)
 | `MAS_RL_USE_BUFFER` | MAS_ | 1 | 1 | 0 |
+| `MAS_RL_VALUE_ONLY` | MAS_ | 1 | 1 | 0 |
 | `MAS_RL_VS_DIAG` | MAS_ | 1 | 1 | 0 |
+| `MAS_RL_USE_KL` | MAS_ | 1 | 1 | 0 |
+| `MAS_KL_ALL_COST` | MAS_ | 1 | 1 | 2e-3 |
+| `MAS_TRUST_R` | MAS_ | 1 | 1 | 0 |
+| `MAS_TRUST_EVERY` | MAS_ | 1 | 1 | 20 |
+| `MAS_RAND_DIR` | MAS_ | 1 | 1 | 0 |
+| `MAS_BASELINE_DETACH` | MAS_ | 1 | 1 | 0 |
+| `MAS_GRAD_PROBE` | MAS_ | 1 | 1 | 0 |
+| `MAS_GRAD_PEVERY` | MAS_ | 1 | 1 | 50 |
+| `MAS_RL_BASELINE_W` | MAS_ | 1 | 1 | 1 |
+| `MAS_RL_WD` | MAS_ | 1 | 1 | 1e-5 |
+| `MAS_REWARD_PROBE` | MAS_ | 1 | 1 | 0 |
+| `MAS_ADV_CENTER` | MAS_ | 1 | 1 | 0 |
+| `MAS_RHO_PROBE` | MAS_ | 1 | 1 | 0 |
+| `MAS_FLOW_PROBE` | MAS_ | 1 | 1 | 0 |
+| `MAS_P3_FIX` | MAS_ | 1 | 1 | 1 |
+| `MAS_TD_PROBE` | MAS_ | 1 | 1 | 0 |
+| `MAS_VTRACE_LAMBDA` | MAS_ | 1 | 1 | 1.0 |
+| `MAS_POLICY_VTRACE_LAMBDA` | MAS_ | 1 | 1 | 1.0 | 新名：policy advantage 的 VTrace λ
+| `MAS_TRAIN_REWARD_DRAW0` | MAS_ | 1 | 1 | 0 |
+| `MAS_DIR_COS` | MAS_ | 1 | 1 | 0 |
+| `MAS_DIST_PROBE` | MAS_ | 1 | 1 | 0 |
+| `MAS_RL_USE_TDLAMBDA` | MAS_ | 1 | 1 | 1 |
+| `MAS_P3_TRACE` | MAS_ | 1 | 1 | 0 |
+| `MAS_RHO_PROBE_EVERY` | MAS_ | 20 | 20 | 50 |
+| `MAS_ADV_PROBE` | MAS_ | 1 | 1 | 0 |
+| `MAS_ADV_PROBE_EVERY` | MAS_ | 20 | 20 | 20 |
+| `MAS_WIN_PROBE` | MAS_ | 1 | 1 | 0 |
 | `MAS_RSS_LIMIT_GB` | MAS_ | 1 | 1 | 0 |
+| `MAS_S4_COLLECT` | MAS_ | 1 | 5 | - |
 | `MAS_SAVE_EVERY_BLOCK` | MAS_ | 1 | 1 | 0 |
 | `MAS_SCALAR_NORM_PATH` | MAS_ | 4 | 4 | - |
+| `MAS_SELECT_MODE` | MAS_ | 1 | 1 | ema |
 | `MAS_SEL_DUMP` | MAS_ | 1 | 1 | - |
 | `MAS_SEL_GUARD` | MAS_ | 1 | 1 | - |
 | `MAS_SEL_GUARD_CLEAN` | MAS_ | 1 | 1 | - |
@@ -146,6 +227,7 @@
 | `MAS_SEL_MAX_SEL` | MAS_ | 1 | 1 | 0 |
 | `MAS_SEQ_SCALE` | MAS_ | 1 | 1 | 16 |
 | `MAS_SERVER_GPU` | MAS_ | 1 | 1 | - |
+| `MAS_SKIP_DIFFICULTY_GUARD` | MAS_ | 1 | 1 | 0 |
 | `MAS_SKIP_KL` | MAS_ | 1 | 1 | 0 |
 | `MAS_SNAPSHOT_INTERVAL` | MAS_ | 1 | 1 | 8.0 |
 | `MAS_SPAWN_CAP` | MAS_ | 1 | 1 | 16 |
@@ -249,7 +331,7 @@
 | `OFF_BOT_RACE` | OFF_ | 1 | 2 | terran |
 | `OFF_CKPT_EACH` | OFF_ | 1 | 1 | 0 |
 | `OFF_DAGGER_DUMP` | OFF_ | 2 | 4 | 0 |
-| `OFF_DAGGER_DUMP_DIR` | OFF_ | 2 | 4 | /home/liuruoze/bvb/dagger_states |
+| `OFF_DAGGER_DUMP_DIR` | OFF_ | 2 | 4 | ./bvb/dagger_states |
 | `OFF_DATA` | OFF_ | 1 | 1 | ./data/replay_data_v3_nonop/ |
 | `OFF_DATA_FROM` | OFF_ | 2 | 2 | 0 |
 | `OFF_DATA_NUM` | OFF_ | 2 | 2 | 90 |
@@ -343,5 +425,8 @@
 | `SUP_HB_STALE` | 其它 | 1 | 1 | 180 |
 | `SUP_MAX` | 其它 | 1 | 1 | 0 |
 | `SUP_PAR` | 其它 | 1 | 1 | 15 |
+| `SUP_RESUME` | 其它 | 1 | 1 | none |
 | `SUP_SECS` | 其它 | 1 | 1 | 3000 |
 | `SUP_STOP_ON_OK` | 其它 | 1 | 1 | 0 |
+|  | MAS_ | 1 | 1 | 0 | 诊断：按模块统计策略/价值/主干梯度能量占比 |
+| `MAS_RL_TEACHER_PATH` | MAS_ | 1 | 1 | (空) | KL 教师的精确权重文件；优于 INIT_MODEL 与字典序回退 |

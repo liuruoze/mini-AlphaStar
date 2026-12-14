@@ -8,6 +8,9 @@ import gc
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import os as _os
+_BS_DETACH = _os.environ.get("MAS_BASELINE_DETACH", "0") == "1"  # [V-LEAK] 切断 baseline 对共享表征的梯度
+_BS_PRINTED = [False]
 from torch.optim import Adam, RMSprop
 
 from alphastarmini.core.arch.scalar_encoder import ScalarEncoder
@@ -243,11 +246,24 @@ class ArchModel(nn.Module):
         if return_logits:
 
             if return_baseline:
-                winloss_baseline_value = self.winloss_baseline.forward(lstm_output, baseline_state, baseline_opponent_state)
-                build_order_baseline_value = self.build_order_baseline.forward(lstm_output, baseline_state, baseline_opponent_state)
-                built_units_baseline_value = self.built_units_baseline.forward(lstm_output, baseline_state, baseline_opponent_state)
-                upgrades_baseline_value = self.upgrades_baseline.forward(lstm_output, baseline_state, baseline_opponent_state)
-                effects_baseline_value = self.effects_baseline.forward(lstm_output, baseline_state, baseline_opponent_state)
+                _bl_in, _bs_in, _bo_in = lstm_output, baseline_state, baseline_opponent_state
+                if _BS_DETACH:
+                    if not _BS_PRINTED[0]:
+                        print("[V-LEAK] baseline detach ACTIVE", flush=True)
+                        _BS_PRINTED[0] = True
+                    def _det(x):
+                        if torch.is_tensor(x): return x.detach()
+                        if isinstance(x, dict): return {k: _det(v) for k, v in x.items()}
+                        if isinstance(x, (list, tuple)): return type(x)(_det(v) for v in x)
+                        return x
+                    _bl_in = _det(lstm_output)
+                    _bs_in = _det(baseline_state)
+                    _bo_in = _det(baseline_opponent_state)
+                winloss_baseline_value = self.winloss_baseline.forward(_bl_in, _bs_in, _bo_in)
+                build_order_baseline_value = self.build_order_baseline.forward(_bl_in, _bs_in, _bo_in)
+                built_units_baseline_value = self.built_units_baseline.forward(_bl_in, _bs_in, _bo_in)
+                upgrades_baseline_value = self.upgrades_baseline.forward(_bl_in, _bs_in, _bo_in)
+                effects_baseline_value = self.effects_baseline.forward(_bl_in, _bs_in, _bo_in)
 
                 baseline_value_list = [winloss_baseline_value, build_order_baseline_value, built_units_baseline_value,
                                        upgrades_baseline_value, effects_baseline_value]
@@ -441,11 +457,24 @@ class ArchModel(nn.Module):
                 units_logits, target_unit_logits, target_location_logits, select_units_num, hidden_state, unit_types_one
 
         elif baseline_state is not None:
-            winloss_baseline_value = self.winloss_baseline.forward(lstm_output, baseline_state, baseline_opponent_state)
-            build_order_baseline_value = self.build_order_baseline.forward(lstm_output, baseline_state, baseline_opponent_state)
-            built_units_baseline_value = self.built_units_baseline.forward(lstm_output, baseline_state, baseline_opponent_state)
-            upgrades_baseline_value = self.upgrades_baseline.forward(lstm_output, baseline_state, baseline_opponent_state)
-            effects_baseline_value = self.effects_baseline.forward(lstm_output, baseline_state, baseline_opponent_state)
+            _bl_in, _bs_in, _bo_in = lstm_output, baseline_state, baseline_opponent_state
+            if _BS_DETACH:
+                if not _BS_PRINTED[0]:
+                    print("[V-LEAK] baseline detach ACTIVE", flush=True)
+                    _BS_PRINTED[0] = True
+                def _det(x):
+                    if torch.is_tensor(x): return x.detach()
+                    if isinstance(x, dict): return {k: _det(v) for k, v in x.items()}
+                    if isinstance(x, (list, tuple)): return type(x)(_det(v) for v in x)
+                    return x
+                _bl_in = _det(lstm_output)
+                _bs_in = _det(baseline_state)
+                _bo_in = _det(baseline_opponent_state)
+            winloss_baseline_value = self.winloss_baseline.forward(_bl_in, _bs_in, _bo_in)
+            build_order_baseline_value = self.build_order_baseline.forward(_bl_in, _bs_in, _bo_in)
+            built_units_baseline_value = self.built_units_baseline.forward(_bl_in, _bs_in, _bo_in)
+            upgrades_baseline_value = self.upgrades_baseline.forward(_bl_in, _bs_in, _bo_in)
+            effects_baseline_value = self.effects_baseline.forward(_bl_in, _bs_in, _bo_in)
 
             del lstm_output
             del baseline_state
@@ -469,7 +498,7 @@ class ArchModel(nn.Module):
 def test():
     # init model
     arch_model = ArchModel()
-    batch_size = AHP.batch_size * AHP.sequence_length
+    batch_size = AHP.actor_batch_size * AHP.sequence_length
     # dummy scalar list
     scalar_list = []
 
@@ -570,7 +599,7 @@ def test():
     opponenet_scalar_out = scalar_list
 
     action_logits, action, _, select_units_num, _ = arch_model.forward(state, 
-                                                                       batch_size=AHP.batch_size, 
+                                                                       batch_size=AHP.actor_batch_size, 
                                                                        sequence_length=AHP.sequence_length, 
                                                                        return_logits=True)
 

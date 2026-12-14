@@ -175,7 +175,7 @@ def getFuncCall(o, feat, prev_obs, use_raw=True):
 
 def run_alphastar_replay(on_server=False, race_name='Protoss'):
     if on_server:
-        REPLAY_PATH = "/home/liuruoze/mini-AlphaStar/data/filtered_replays_1/" 
+        REPLAY_PATH = "./data/filtered_replays_1/" 
         COPY_PATH = None
         SAVE_PATH = "./result.csv"
         max_steps_of_replay = FLAGS.max_steps_of_replay

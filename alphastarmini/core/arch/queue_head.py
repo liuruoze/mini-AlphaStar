@@ -3,6 +3,7 @@
 
 " Queue Head."
 
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -64,6 +65,9 @@ class QueueHead(nn.Module):
         queue_logits = self.embed_fc(x)
 
         temperature = self.temperature if self.is_rl_training else 1
+        _env_t = float(os.environ.get("MAS_RL_TEMPERATURE", "0") or "0")
+        if _env_t > 0 and self.is_rl_training:
+            temperature = _env_t
         queue_logits = queue_logits / temperature
 
         if queue is None:
