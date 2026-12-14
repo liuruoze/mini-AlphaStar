@@ -199,9 +199,31 @@ def calculate_unit_counts_bow_numpy(obs):
 
 # the probe, drone, and SCV are not counted in build order
 # the pylon, drone, and supplypot are not counted in build order
+# [MAS_BO_INCLUDE_WORKERS] 12-01 新增开关：=1 时保留农民(Probe84)/水晶(Pylon60)等，
+#   BO 里包含经济事件（真实建造顺序 Probe->Pylon->Gateway...）。默认 0 保持 mAS 原设计。
+#   用途：Z 伪奖励实验对比"含/不含经济事件"的 build order 信号。
+MAS_BO_INCLUDE_WORKERS = os.environ.get("MAS_BO_INCLUDE_WORKERS", "0") == "1"
 outer_type_list = [84, 104, 45, 60, 106, 19] 
 outer_type_index_list = [unit_tpye_to_unit_type_index(i) for i in outer_type_list]
 
+
+# [MAS_BO_TAG_DEDUP] 12-01: tag 历史累积去重版 BO。
+# 用 raw_units 的 tag 判断是否新单位，同一 tag 再次出现(采气进出气矿)不计为新事件。
+# ever_seen_tags 由调用方在 episode 开始时重置为空 set。
+def calculate_build_order_by_tag(previous_bo, ever_seen_tags, obs, next_obs):
+    from pysc2.lib.features import FeatureUnit as FU
+    def _my_units(o):
+        raw = o["raw_units"] if isinstance(o, dict) else o.raw_units
+        my = raw[raw[:, FU.alliance] == 1]
+        return [(int(t), int(ut)) for t, ut in zip(my[:, FU.tag], my[:, FU.unit_type])]
+    cur = _my_units(next_obs)
+    bo = list(previous_bo)
+    for tag, ut in cur:
+        if tag not in ever_seen_tags:
+            bo.append(ut)
+    for tag, ut in cur:
+        ever_seen_tags.add(tag)
+    return bo
 
 def calculate_build_order(previous_bo, obs, next_obs):
     # calculate the build order
@@ -216,7 +238,9 @@ def calculate_build_order(previous_bo, obs, next_obs):
     print("diff:", diff) if debug else None
 
     # remove types that should not be considered
-    diff[0, outer_type_index_list] = 0
+    # [MAS_BO_INCLUDE_WORKERS] =1 时跳过过滤，农民/水晶进入 BO
+    if not MAS_BO_INCLUDE_WORKERS:
+        diff[0, outer_type_index_list] = 0
 
     diff_count = torch.sum(diff).item()
     print("diff between unit_counts_bow", diff_count) if debug else None

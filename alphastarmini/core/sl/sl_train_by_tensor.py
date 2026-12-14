@@ -139,11 +139,11 @@ def split_indices(total):
 
 # hyper paramerters
 # use the same as in RL
-# BATCH_SIZE = AHP.batch_size
+# BATCH_SIZE = AHP.learner_batch_size
 # SEQ_LEN = AHP.sequence_length
 
 # important: use larger batch_size and smaller seq_len in SL!
-BATCH_SIZE = int(os.environ.get("MAS_SL_BATCH", str(3 * AHP.batch_size)))
+BATCH_SIZE = int(os.environ.get("MAS_SL_BATCH", str(3 * AHP.learner_batch_size)))
 
 # ---- 第 79 轮（DS，#27）：SEQ_LEN 可配，用于对齐"官方 21 年模型训练时的设置" ----
 # 时间线（与 #26 的 Smart 替换同源）：

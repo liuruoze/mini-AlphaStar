@@ -5,6 +5,7 @@
 
 import random
 
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -23,6 +24,9 @@ from alphastarmini.lib.sc2 import raw_actions_mapping_protoss as RAMP
 __author__ = "Ruo-Ze Liu"
 
 debug = False
+
+
+_TEMP_SHOWN = False
 
 
 class ActionTypeHead(nn.Module):
@@ -121,6 +125,17 @@ class ActionTypeHead(nn.Module):
                 pass
 
         temperature = self.temperature if self.is_rl_training else 1
+        _env_t = float(os.environ.get("MAS_RL_TEMPERATURE", "0") or "0")
+        if _env_t > 0 and self.is_rl_training:
+            temperature = _env_t
+            global _TEMP_SHOWN
+            try:
+                if not _TEMP_SHOWN:
+                    print("[temp] effective=%.2f (override)" % temperature, flush=True)
+                    _TEMP_SHOWN = True
+            except NameError:
+                _TEMP_SHOWN = True
+                print("[temp] effective=%.2f (override)" % temperature, flush=True)
         action_type_logits = action_type_logits / temperature
         print('action_type_logits:', action_type_logits) if debug else None
         print('action_type_logits.shape:', action_type_logits.shape) if debug else None

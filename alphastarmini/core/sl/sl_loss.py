@@ -23,11 +23,6 @@ debug = False
 
 
 def get_sl_loss(traj_batch, model, use_mask=True, use_eval=False):
-    """遗留实现：训练路径实际走 sl_loss_multi_gpu.get_sl_loss_for_tensor。
-
-    2026-11-19：修掉了"按 4 个返回值解包 forward"的崩溃，但本函数的 label 约定
-    与训练路径不同（合成输入上 loss 量级异常），**不要拿它做评估**，只作为参考保留。
-    """
     # criterion = nn.CrossEntropyLoss()
     # due to CrossEntropyLoss only accepts loss with lables.shape = [N]
     # we define a loss accept soft_target, which label.shape = [N, C]

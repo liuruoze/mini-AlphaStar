@@ -27,7 +27,7 @@ class Core(nn.Module):
     '''
 
     def __init__(self, embedding_dim=AHP.original_1024, hidden_dim=AHP.lstm_hidden_dim, 
-                 batch_size=AHP.batch_size,
+                 batch_size=AHP.actor_batch_size,
                  sequence_length=AHP.sequence_length,
                  n_layers=AHP.lstm_layers, drop_prob=0.0):
         super(Core, self).__init__()

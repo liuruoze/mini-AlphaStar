@@ -123,7 +123,8 @@ class ConstSize(object):
 
 
 # for the arch model parameters
-ArchHyperParameters = namedtuple('ArchHyperParameters', ['batch_size',
+ArchHyperParameters = namedtuple('ArchHyperParameters', ['actor_batch_size',
+                                                         'learner_batch_size',
                                                          'sequence_length',
                                                          'max_entities', 
                                                          'max_selected',
@@ -163,7 +164,8 @@ ArchHyperParameters = namedtuple('ArchHyperParameters', ['batch_size',
 
 # alphastar hyper parameters
 AlphaStar_Input_Scale = 64  # default is 1 on server
-AlphaStar_Arch_Hyper_Parameters = ArchHyperParameters(batch_size=int(512 / AlphaStar_Input_Scale),
+AlphaStar_Arch_Hyper_Parameters = ArchHyperParameters(actor_batch_size=int(512 / AlphaStar_Input_Scale),
+                                                      learner_batch_size=int(os.environ.get('MAS_LEARNER_BATCH', 512 / AlphaStar_Input_Scale)),
                                                       sequence_length=int(64 / AlphaStar_Input_Scale),
                                                       max_selected=int(64 / AlphaStar_Input_Scale),
                                                       max_entities=int(512),
@@ -203,7 +205,8 @@ AlphaStar_Arch_Hyper_Parameters = ArchHyperParameters(batch_size=int(512 / Alpha
 
 # mini-alphastar hyper parameters
 # Mini_Scale = P.Mini_Scale default is: 16 on laptop and 4 on server. use Batch_Scale, Seq_Scale, Select_Scale to replace it
-MiniStar_Arch_Hyper_Parameters = ArchHyperParameters(batch_size=int(16 * 8 / P.Batch_Scale),
+MiniStar_Arch_Hyper_Parameters = ArchHyperParameters(actor_batch_size=int(16 * 8 / P.Batch_Scale),
+                                                     learner_batch_size=int(os.environ.get('MAS_LEARNER_BATCH', 16 * 8 / P.Batch_Scale)),
                                                      sequence_length=int(16 * 8 / P.Seq_Scale),
                                                      max_selected=int(48 / P.Select_Scale),                                                    
                                                      max_entities=int(os.environ.get("MAS_MAX_ENTITIES", "128")),

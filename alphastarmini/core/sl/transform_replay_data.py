@@ -460,7 +460,7 @@ def get_map_data_for_replay(replay_path):
 def test(on_server=False):
 
     if on_server:
-        REPLAY_PATH = P.replay_path  # "/home/liuruoze/data4/mini-AlphaStar/data/filtered_replays_1/" 
+        REPLAY_PATH = P.replay_path  # "./data4/mini-AlphaStar/data/filtered_replays_1/" 
         COPY_PATH = None
         SAVE_PATH = "./result.csv"
         max_steps_of_replay = FLAGS.max_steps_of_replay

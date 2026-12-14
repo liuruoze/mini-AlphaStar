@@ -54,7 +54,7 @@ RESTORE = args.restore
 NORM = args.norm
 
 # hyper paramerters
-BATCH_SIZE = AHP.batch_size
+BATCH_SIZE = AHP.learner_batch_size
 print('BATCH_SIZE:', BATCH_SIZE) if debug else None
 SEQ_LEN = AHP.sequence_length
 print('SEQ_LEN:', SEQ_LEN) if debug else None

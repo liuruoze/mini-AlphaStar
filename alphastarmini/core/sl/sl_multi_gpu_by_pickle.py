@@ -78,7 +78,7 @@ if not os.path.exists(MODEL_PATH):
 RESTORE_PATH = MODEL_PATH + 'sl_21-11-16_13-30-24.pth'
 
 # hyper paramerters
-BATCH_SIZE = AHP.batch_size
+BATCH_SIZE = AHP.learner_batch_size
 print('BATCH_SIZE:', BATCH_SIZE) if debug else None
 SEQ_LEN = AHP.sequence_length
 print('SEQ_LEN:', SEQ_LEN) if debug else None

@@ -3,6 +3,7 @@
 
 " Target Unit Head."
 
+import os
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -130,6 +131,9 @@ class TargetUnitHead(nn.Module):
         target_unit_logits = y.masked_fill(~mask, -1e9)
 
         temperature = self.temperature if self.is_rl_training else 1
+        _env_t = float(os.environ.get("MAS_RL_TEMPERATURE", "0") or "0")
+        if _env_t > 0 and self.is_rl_training:
+            temperature = _env_t
         target_unit_logits = target_unit_logits / temperature
         print("target_unit_logits:", target_unit_logits) if debug else None
         print("target_unit_logits.shape:", target_unit_logits.shape) if debug else None
