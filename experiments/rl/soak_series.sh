@@ -9,7 +9,7 @@
 set -u
 ROOT=/tmp/series
 mkdir -p "$ROOT"
-cd /home/liuruoze/mini-AlphaStar || exit 9
+cd ./mini-AlphaStar || exit 9
 
 export MAS_RL_INIT_MODEL=model/sl/cwH5h_s20261207/sl_26-11-15_09-37-33_best.pth
 export MAS_BS_STALL_WATCH=1

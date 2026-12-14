@@ -22,8 +22,10 @@
   SUP_HB_STALE  v_steps 多久没涨 / 心跳多久没更新判僵死（秒），默认 180
   SUP_STOP_ON_OK  正常结束（rc=0）就停，默认 0（诱捕模式：一直重跑）
   MAS_RL_INIT_MODEL  透传给 _soak_run.sh
+  SUP_RESUME   none/weights/metered/full 四档续训（默认 none）
 """
 import datetime
+import io
 import os
 import shutil
 import signal
@@ -43,9 +45,53 @@ STOP_ON_OK = os.environ.get("SUP_STOP_ON_OK", "0") == "1"
 CHECK = float(os.environ.get("SUP_CHECK", "30"))
 HB_STALE = float(os.environ.get("SUP_HB_STALE", "180"))
 
+# HY_RESUME_SUP: 三档续训开关
+#   none(默认)=每轮从SL冷启动; weights=续权重; metered=权重+计量; full=完整(含optimizer)
+RESUME = os.environ.get("SUP_RESUME", "none").strip().lower()
+if RESUME not in ("none", "weights", "metered", "full"):
+    print("[sup] 非法 SUP_RESUME=%r，回落 none" % RESUME, flush=True)
+    RESUME = "none"
+SL_WEIGHT = os.environ.get("MAS_RL_INIT_MODEL", "")  # 档none的基线SL权重
+CKPT_GLOB = "rl_*.pth"  # PS存盘前缀（排除 .meta.json / .opt.pth）
+# HY_RESUME_SUP: 续训状态用**固定路径**，不与 checkpoint 文件名绑定，
+# 避免"选到新ckpt但opt/meta还是旧的"错配。PS 每次存盘也会更新固定meta。
+RESUME_META_FIXED = os.path.join(ROOT, "model", "resume_state.meta.json")
+RESUME_OPT_FIXED = os.path.join(ROOT, "model", "resume_state.opt.pth")
+
 
 def _stamp():
     return datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+
+
+def _read_meta_field(meta_path, key, default):
+    """HY_RESUME_SUP: 安全读 meta 字段；损坏返回 default。"""
+    try:
+        import json as _j
+        with io.open(meta_path, "r", encoding="utf-8") as _f:
+            return _j.load(_f).get(key, default)
+    except Exception:
+        return default
+
+
+def _latest_resume_assets():
+    """HY_RESUME_SUP: 找最新的 checkpoint + meta + opt（按 mtime）。返回 (ckpt, meta, opt) 或 (None,None,None)。"""
+    import glob as _g
+    model_dir = os.path.join(ROOT, "model")
+    cands = []
+    for p in _g.glob(os.path.join(model_dir, CKPT_GLOB)):
+        if p.endswith(".meta.json") or p.endswith(".opt.pth"):
+            continue
+        try:
+            cands.append((os.path.getmtime(p), p))
+        except Exception:
+            pass
+    if not cands:
+        return None, None, None
+    cands.sort(reverse=True)
+    ckpt = cands[0][1]
+    meta = ckpt + ".meta.json"
+    opt = ckpt + ".opt.pth"
+    return ckpt, (meta if os.path.exists(meta) else ""), (opt if os.path.exists(opt) else "")
 
 
 def _sh(cmd, timeout=8):
@@ -113,6 +159,12 @@ def capture(tag, reason, pgid):
 
 
 def main():
+    # [guard][DS三次] supervisor 启动时校验 loss profile，拿不到就拒绝启动
+    _lp = os.environ.get("MAS_RL_LOSS_PROFILE", "").strip().lower()
+    if _lp not in ("minimal", "official"):
+        print("[sup] MAS_RL_LOSS_PROFILE 必须是 minimal|official（当前=%r）。"
+              "supervisor 拒绝启动，避免无限重启一个必定失败的任务。" % _lp, flush=True)
+        return 2
     if not os.path.exists(RUNNER):
         print("[sup] 找不到 %s" % RUNNER, flush=True)
         return 2
@@ -120,6 +172,7 @@ def main():
     index = os.path.join(LOG_DIR, "sup_index.txt")
 
     attempt = 0
+    fast_fail = 0   # [DS三次] 连续快速失败计数（疑似配置错误）
     while True:
         attempt += 1
         if MAX_ATTEMPTS and attempt > MAX_ATTEMPTS:
@@ -132,6 +185,38 @@ def main():
 
         env = dict(os.environ)
         env.setdefault("SUP_TAG", tag)
+        # HY_RESUME_SUP: 按档位设置续训环境变量
+        env["MAS_RESUME_MODE"] = RESUME
+        env["MAS_RESUME_ROUND"] = str(attempt)
+        if RESUME in ("weights", "metered", "full"):
+            ckpt, _ckpt_meta, _ckpt_opt = _latest_resume_assets()
+            if ckpt:
+                env["MAS_RL_INIT_MODEL"] = ckpt
+                print("[sup] 续训权重: %s" % os.path.basename(ckpt), flush=True)
+            elif SL_WEIGHT:
+                env["MAS_RL_INIT_MODEL"] = SL_WEIGHT
+                print("[sup] 无 checkpoint，回落 SL 权重: %s" % SL_WEIGHT, flush=True)
+            # 用固定路径读写续训状态（与ckpt名解耦，避免错配）
+            _meta = RESUME_META_FIXED
+            _opt = RESUME_OPT_FIXED
+            if RESUME in ("metered", "full") and os.path.exists(_meta):
+                env["MAS_RESUME_META"] = _meta
+                env["MAS_RESUME_BASE_STEPS"] = str(
+                    int(_read_meta_field(_meta, "total_steps", 0)))
+                env["MAS_RESUME_BASE_WALL"] = str(
+                    float(_read_meta_field(_meta, "total_wall_time_sec", 0)))
+                env["MAS_RESUME_BASE_UPDATES"] = str(
+                    int(_read_meta_field(_meta, "total_optimizer_updates", 0)))
+                print("[sup] 续训计量基线: steps=%s"
+                      % env["MAS_RESUME_BASE_STEPS"], flush=True)
+            if RESUME == "full" and os.path.exists(_opt):
+                env["MAS_RESUME_OPT"] = _opt
+            # 输出回固定路径（PS写meta、父进程退出写opt）
+            env["MAS_RESUME_META_OUT"] = _meta
+            env["MAS_RESUME_OPT_OUT"] = _opt
+        else:
+            if SL_WEIGHT:
+                env["MAS_RL_INIT_MODEL"] = SL_WEIGHT
         proc = subprocess.Popen(
             ["bash", RUNNER, tag, SECS, "1", PAR, ACT, "1"],
             cwd=ROOT, env=env, preexec_fn=os.setsid)
@@ -229,6 +314,19 @@ def main():
         if rc == 0 and STOP_ON_OK:
             print("[sup] 正常结束且 SUP_STOP_ON_OK=1，不再重启", flush=True)
             return 0
+
+        # [DS三次] 连续快速失败熔断：配置错误（如未设 profile）会让 _soak_run.sh 秒退，
+        # 没有熔断会每秒重启几十次、刷爆日志。3 次 <10s 失败 → 中止。
+        if rc != 0 and dur < 10:
+            fast_fail += 1
+            if fast_fail >= 3:
+                print("[sup] 连续 %d 次在 10s 内失败（rc=%s），疑似配置错误；"
+                      "中止重启，避免刷爆日志。请检查 MAS_RL_LOSS_PROFILE 等变量。"
+                      % (fast_fail, rc), flush=True)
+                return 3
+            time.sleep(60)   # 退避，不要 spin
+        else:
+            fast_fail = 0
 
 
 if __name__ == "__main__":
